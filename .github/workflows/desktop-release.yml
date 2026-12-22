@@ -2,26 +2,34 @@ name: Desktop Release
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'Build target (all / macos / windows)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - macos
+          - windows
   push:
     tags:
       - 'v*'
 
 jobs:
-  build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            build_cmd: npm run desktop:win
-          - os: macos-latest
-            build_cmd: npm run desktop:mac
-
+  build-windows:
+    name: Build (windows-latest)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows'
+    runs-on: windows-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 & SHA-1 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,17 +43,57 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Build desktop package
+      - name: Build Windows package
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
-        run: ${{ matrix.build_cmd }}
+        run: npm run desktop:win
 
-      - name: Upload release artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lyric-workbench-${{ matrix.os }}
+          name: lyric-workbench-windows
           path: |
             release/*.exe
+            release/*.blockmap
+            release/latest*.yml
+          if-no-files-found: error
+
+  build-macos:
+    name: Build (macos-latest)
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'macos'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository (SHA-256 & SHA-1 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            clone --depth=1 --branch "${GITHUB_REF_NAME}" "https://github.com/${GITHUB_REPOSITORY}.git" .
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build macOS package
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run desktop:mac
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyric-workbench-macos
+          path: |
             release/*.dmg
             release/*.zip
             release/*.blockmap
