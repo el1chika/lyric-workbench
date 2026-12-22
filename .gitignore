@@ -1,0 +1,31 @@
+node_modules/
+dist/
+data/
+deploy/
+release/
+.env
+.env.*
+.codex_*
+*.log
+
+# OS & editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# Local DB / backups / secrets (if placed outside data/)
+*.bak
+*.tmp
+*.damaged-*
+*.db
+*.sqlite*
+.llm-secret.*
+.writer.sock
+db.json
+
+# Build / test caches
+*.tsbuildinfo
+coverage/

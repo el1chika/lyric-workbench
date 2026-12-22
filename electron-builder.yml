@@ -1,0 +1,50 @@
+appId: com.lyricworkbench.app
+productName: Lyric Workbench
+directories:
+  output: release
+  buildResources: build
+files:
+  - "dist/**/*"
+  - "electron/**/*"
+  - "server/**/*"
+  - "package.json"
+  - "node_modules/**/*"
+  - "!data/**"
+  - "!release/**"
+  - "!**/*.map"
+  - "!**/README*"
+  - "!**/CHANGELOG*"
+asar: true
+asarUnpack:
+  - "node_modules/kuromoji/dict/**/*"
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 歌词工作台
+  artifactName: "Lyric-Workbench-Setup-${version}-${arch}.${ext}"
+portable:
+  artifactName: "Lyric-Workbench-Portable-${version}-${arch}.${ext}"
+mac:
+  icon: build/icon-master.png
+  category: public.app-category.music
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: "Lyric-Workbench-${version}-${arch}.${ext}"

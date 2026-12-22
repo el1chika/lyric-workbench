@@ -1,0 +1,352 @@
+import type { CustomDictEntry, LLMSettings, Song, WorkbenchDB, ReviewComment } from '../types'
+import type { StructureProposal } from './structure'
+
+const FALLBACK_KEY = 'lyric_workbench_local_db_v1'
+
+export type Incoming = { songId: string; comment: ReviewComment }
+const pendingKey = FALLBACK_KEY + '_pending'
+let adminToken = ''
+export class LibraryError extends Error {}
+export class AdminRequired extends Error {}
+export function setAdminToken(value: string) {
+  adminToken = value
+}
+async function adminFetch(path: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers)
+  if (adminToken) headers.set('Authorization', 'Bearer ' + adminToken)
+  const res = await fetch(path, { ...init, headers, redirect: 'error' })
+  if (res.status === 401) throw new AdminRequired('请输入管理员令牌')
+  return res
+}
+export function cacheDB(db: WorkbenchDB, pending?: string[]) {
+  try {
+    const safe = { ...db, settings: { ...db.settings, llm: { ...db.settings.llm, apiKey: '' } } }
+    if (pending !== undefined) {
+      // Keep unpublished content and its replay metadata together, in this tab only.
+      sessionStorage.setItem(pendingKey, JSON.stringify({ db: safe, pending }))
+    } else {
+      try { sessionStorage.removeItem(pendingKey) } catch {}
+      localStorage.setItem(FALLBACK_KEY, JSON.stringify({ db: safe }))
+      localStorage.removeItem(pendingKey) // obsolete shared draft metadata
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+function cachedLibrary(): { db: WorkbenchDB; pending?: string[] } | undefined {
+  try {
+    const draft = JSON.parse(sessionStorage.getItem(pendingKey) || 'null')
+    if (draft?.db && Array.isArray(draft.pending)) {
+      draft.db.settings.llm.apiKey = ''
+      return draft
+    }
+  } catch {}
+  try {
+    const parsed = JSON.parse(localStorage.getItem(FALLBACK_KEY) || 'null')
+    // Older builds overwrote the shared snapshot with drafts of unknown ownership.
+    if (!parsed || parsed.pending !== undefined || localStorage.getItem(pendingKey)) return
+    const db = parsed.db || parsed
+    db.settings.llm.apiKey = ''
+    return { db }
+  } catch {
+    return
+  }
+}
+export async function serverLibrary(): Promise<WorkbenchDB> {
+  const res = await adminFetch('/api/db', { cache: 'no-store', signal: AbortSignal.timeout(30000) })
+  if (!res.ok) {
+    const detail = await res.json().catch(() => null)
+    throw new LibraryError(detail?.error || '读取歌词库失败，HTTP ' + res.status)
+  }
+  return res.json()
+}
+export async function serverRevision(): Promise<number> {
+  const res = await adminFetch('/api/db/rev', { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+  if (!res.ok) throw new LibraryError('无法检查服务器版本')
+  return (await res.json()).rev
+}
+
+export async function fetchDB(): Promise<{
+  db: WorkbenchDB
+  backendOnline: boolean
+  pending?: string[]
+  conflict?: WorkbenchDB
+}> {
+  let db: WorkbenchDB
+  try {
+    db = await serverLibrary()
+  } catch (e) {
+    if (e instanceof AdminRequired || e instanceof LibraryError) throw e
+    const local = cachedLibrary()
+    if (local) return { ...local, backendOnline: false }
+    throw Error('后端服务未启动且本地暂无缓存数据')
+  }
+  const local = cachedLibrary()
+  if (local?.pending) {
+    if (local.db.rev === undefined || local.db.rev !== db.rev)
+      return { db, backendOnline: true, conflict: local.db }
+    // Only replay changes from this exact base. The server checks rev again on PUT.
+    return { ...local, backendOnline: true }
+  }
+  cacheDB(db)
+  return { db, backendOnline: true }
+}
+
+export async function persistDB(
+  db: WorkbenchDB,
+  knownComments: string[]
+): Promise<{
+  rev: number
+  added: Incoming[]
+  hasApiKey: boolean
+  hasStoredKey: boolean
+  storedEndpointMatches?: boolean
+} | 'conflict' | 'error' | null> {
+  try {
+    const res = await adminFetch('/api/db', {
+      method: 'PUT',
+      signal: AbortSignal.timeout(30000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...db, knownComments }),
+    })
+    if (res.status === 409) return 'conflict'
+    return res.ok ? await res.json() : 'error'
+  } catch {
+    return null
+  }
+}
+export async function tokenizeLines(
+  lines: string[],
+  customDict: CustomDictEntry[]
+): Promise<Array<Array<{ surface: string; reading?: string; romaji?: string; hasKanji?: boolean }>>> {
+  const res = await adminFetch('/api/tokenize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lines, customDict }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '分词服务不可用' }))
+    throw new Error(err.error || '分词失败')
+  }
+  const data = await res.json()
+  return data.lines
+}
+
+export async function parseUploadedFile(file: File): Promise<string> {
+  // Base64 expands the payload by a third inside the 15 MiB JSON request.
+  if (file.size > 11 * 1024 * 1024) throw Error('文件过大，请选择不超过 11 MiB 的文件')
+  const buf = await file.arrayBuffer()
+  const bytes = new Uint8Array(buf)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  const contentBase64 = btoa(binary)
+  const res = await adminFetch('/api/parse-file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: file.name, contentBase64 }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '文件解析失败' }))
+    throw new Error(err.error || '文件解析失败')
+  }
+  const data = await res.json()
+  return data.text as string
+}
+
+export interface LlmSuggestion {
+  lineIndex: number
+  surface: string
+  current?: string
+  suggested?: string
+  alternatives?: string[]
+  reason?: string
+}
+
+export async function requestLlmReview(lines: string[], llm: LLMSettings): Promise<LlmSuggestion[]> {
+  const res = await adminFetch('/api/llm-review', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ lines, llm }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.error || 'LLM 复核失败')
+  }
+  return Array.isArray(data.suggestions) ? data.suggestions : []
+}
+
+export interface LlmTestResult {
+  ok: boolean
+  httpStatus?: number
+  durationMs?: number
+  model?: string
+  resolvedIp?: string
+  reply?: string
+  phase?: string
+  error?: string
+}
+
+export interface LlmModelsResult {
+  ok: boolean
+  models?: string[]
+  durationMs?: number
+  httpStatus?: number
+  resolvedIp?: string
+  phase?: string
+  error?: string
+}
+
+export interface LlmLogEntry {
+  id: string
+  at: string
+  task: 'test' | 'review' | 'structure' | 'models'
+  ok: boolean
+  phase: string
+  httpStatus?: number
+  durationMs: number
+  model?: string
+  resolvedIp?: string
+  responseChars?: number
+  target?: string
+  error?: string
+}
+
+export interface LlmKeyStatus {
+  hasApiKey: boolean
+  hasStoredKey: boolean
+  storedEndpointMatches: boolean
+  cipher?: string
+}
+
+export async function saveLlmKey(endpoint: string, apiKey: string): Promise<LlmKeyStatus> {
+  const res = await adminFetch('/api/llm-key', {
+    method: 'PUT',
+    signal: AbortSignal.timeout(15000),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ endpoint, apiKey }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '保存 API Key 失败')
+  return {
+    hasApiKey: Boolean(data.hasApiKey),
+    hasStoredKey: Boolean(data.hasStoredKey),
+    storedEndpointMatches: Boolean(data.storedEndpointMatches),
+    cipher: typeof data.cipher === 'string' ? data.cipher : undefined,
+  }
+}
+
+export async function deleteLlmKey(): Promise<LlmKeyStatus> {
+  const res = await adminFetch('/api/llm-key', {
+    method: 'DELETE',
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '清除 API Key 失败')
+  return {
+    hasApiKey: Boolean(data.hasApiKey),
+    hasStoredKey: Boolean(data.hasStoredKey),
+    storedEndpointMatches: Boolean(data.storedEndpointMatches),
+  }
+}
+
+export async function fetchLlmModels(llm: LLMSettings): Promise<LlmModelsResult> {
+  const res = await adminFetch('/api/llm-models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ llm }),
+  })
+  const data = await res.json().catch(() => ({}))
+  return { ok: res.ok && !!data.ok, ...data }
+}
+
+export async function testLlmConnection(llm: LLMSettings): Promise<LlmTestResult> {
+  const res = await adminFetch('/api/llm-test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ llm }),
+  })
+  const data = await res.json().catch(() => ({}))
+  return { ok: res.ok && !!data.ok, ...data }
+}
+
+export async function fetchLlmLogs(): Promise<LlmLogEntry[]> {
+  const res = await adminFetch('/api/llm-logs', { cache: 'no-store' })
+  if (!res.ok) throw new Error('读取日志失败')
+  const data = await res.json()
+  return Array.isArray(data.logs) ? data.logs : []
+}
+
+export async function clearLlmLogs(): Promise<void> {
+  await adminFetch('/api/llm-logs', { method: 'DELETE' })
+}
+
+export async function requestLlmStructure(payload: {
+  lyrics: string
+  translation?: string
+  mode?: 'auto' | 'llm' | 'rules'
+  llm?: LLMSettings
+}): Promise<StructureProposal> {
+  const res = await adminFetch('/api/llm-structure', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(data.error || '段落整理失败')
+  }
+  return data as StructureProposal
+}
+
+export function shareUrl(token: string) {
+  return `${window.location.origin}/?share=${encodeURIComponent(token)}`
+}
+
+export async function updateShare(
+  songId: string,
+  action: 'status' | 'create' | 'copy' | 'regenerate' | 'revoke',
+  expectedToken?: string | null,
+): Promise<string | null> {
+  const res = await adminFetch(`/api/songs/${encodeURIComponent(songId)}/share`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action, expectedToken }),
+    signal: AbortSignal.timeout(15000),
+  })
+  if (res.status === 409) throw new Error('分享状态已变更，请重新打开分享窗口')
+  if (res.status === 404) throw new Error('服务器上找不到这首歌，请先保存')
+  if (!res.ok) throw new Error('分享操作失败，请重试')
+  const { shareToken } = await res.json()
+  if (shareToken === null && (action === 'status' || action === 'revoke')) return null
+  if (typeof shareToken !== 'string' || !shareToken) throw new Error('分享链接无效')
+  return shareToken
+}
+
+export async function createShareLink(songId: string): Promise<string> {
+  const token = await updateShare(songId, 'create')
+  if (!token) throw new Error('生成分享链接失败')
+  return shareUrl(token)
+}
+
+export class ShareExpired extends Error {}
+export async function fetchSharedSong(token: string): Promise<Song> {
+  const res = await fetch(`/api/share/${encodeURIComponent(token)}`, { signal: AbortSignal.timeout(15000) })
+  if (res.status === 404) throw new ShareExpired('分享链接无效或已失效')
+  if (!res.ok) throw new Error('读取分享歌曲失败，HTTP ' + res.status)
+  const data = await res.json()
+  return data.song as Song
+}
+
+export async function submitSharedComment(token: string, payload: Record<string, unknown>) {
+  const res = await fetch(`/api/share/${encodeURIComponent(token)}/comments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(20000),
+  })
+  if (!res.ok) throw Error((await res.json().catch(() => ({}))).error || '提交批注失败')
+  return res.json()
+}

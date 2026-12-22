@@ -1,0 +1,517 @@
+import { useState } from 'react'
+import { MessageSquarePlus, Trash2, Pencil, Copy, Download, Upload, Clock3 } from 'lucide-react'
+import { useStudio, copyText, Search, selectedQuote, LineMeta, CheckBox } from './ui'
+import RubyLine, { defaults, RubySwitch, type RubyMode } from './RubyLine'
+import { formatTime } from '../lib/kana'
+import { findLine, linesOf, textOf, now } from '../lib/song'
+import {
+  COMMENT_CAT_LABELS as cats,
+  COMMENT_STATUS_LABELS as statuses,
+  buildReviewMarkdown,
+  downloadBlob,
+} from '../lib/export'
+import type { ReviewComment } from '../types'
+
+const cycle = ['open', 'modified', 'resolved'] as const
+const MAX_IMPORT_BYTES = 2 * 1024 * 1024
+const MAX_IMPORT_COMMENTS = 500
+const MAX_ID_LEN = 128
+const MAX_BODY_LEN = 2000
+const MAX_SUGGESTION_LEN = 300
+const MAX_QUOTE_LEN = 200
+const MAX_AUTHOR_LEN = 60
+
+function isValidComment(c: unknown): c is Record<string, unknown> & Pick<ReviewComment, 'id' | 'lineId' | 'body' | 'category' | 'status'> {
+  if (!c || typeof c !== 'object' || Array.isArray(c)) return false
+  const x = c as Record<string, unknown>
+  return (
+    typeof x.id === 'string' &&
+    !!x.id.trim() &&
+    x.id.length <= MAX_ID_LEN &&
+    typeof x.lineId === 'string' &&
+    !!x.lineId.trim() &&
+    x.lineId.length <= MAX_ID_LEN &&
+    typeof x.body === 'string' &&
+    [x.author, x.quote, x.suggestion].every((v) => v === undefined || typeof v === 'string') &&
+    (x.timestamp === undefined ||
+      (typeof x.timestamp === 'number' && Number.isFinite(x.timestamp) && x.timestamp >= 0)) &&
+    typeof x.category === 'string' &&
+    Object.hasOwn(cats, x.category) &&
+    typeof x.status === 'string' &&
+    (cycle as readonly string[]).includes(x.status)
+  )
+}
+function projectComment(raw: Record<string, unknown>): ReviewComment {
+  const id = (raw.id as string).trim()
+  const lineId = (raw.lineId as string).trim()
+  const body = raw.body as string
+  const quote = raw.quote as string | undefined
+  const suggestion = raw.suggestion as string | undefined
+  const author = raw.author as string | undefined
+  if (body.length > MAX_BODY_LEN) throw Error(`批注正文超出长度上限（${MAX_BODY_LEN} 字）`)
+  if (suggestion !== undefined && suggestion.length > MAX_SUGGESTION_LEN)
+    throw Error(`修改建议超出长度上限（${MAX_SUGGESTION_LEN} 字）`)
+  if (quote !== undefined && quote.length > MAX_QUOTE_LEN)
+    throw Error(`引用文字超出长度上限（${MAX_QUOTE_LEN} 字）`)
+  if (author !== undefined && author.length > MAX_AUTHOR_LEN)
+    throw Error(`批阅人名称超出长度上限（${MAX_AUTHOR_LEN} 字）`)
+  const createdAt =
+    typeof raw.createdAt === 'string' && raw.createdAt.trim() ? raw.createdAt.trim() : now()
+  const updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt : undefined
+  const comment: ReviewComment = {
+    id,
+    lineId,
+    category: raw.category as ReviewComment['category'],
+    status: raw.status as ReviewComment['status'],
+    body,
+    createdAt,
+  }
+  if (quote !== undefined) comment.quote = quote
+  if (suggestion !== undefined) comment.suggestion = suggestion
+  if (raw.timestamp !== undefined) comment.timestamp = raw.timestamp as number
+  if (author !== undefined) comment.author = author
+  if (updatedAt !== undefined) comment.updatedAt = updatedAt
+  if (Array.isArray(raw.tokenIds)) {
+    const tids = raw.tokenIds.filter((t): t is string => typeof t === 'string' && !!t.trim())
+    if (tids.length) comment.tokenIds = [...new Set(tids)]
+  }
+  return comment
+}
+function signature(c: ReviewComment) {
+  return JSON.stringify([
+    c.lineId,
+    c.category,
+    c.quote || '',
+    c.suggestion || '',
+    c.body,
+    c.timestamp,
+    c.author || '',
+  ])
+}
+export default function ReviewView() {
+  const { song, shared, selected, select, jump, audio, playAt, playingLine, compose, commit, notify } =
+    useStudio()
+  const [status, filter] = useState(''),
+    [cat, category] = useState(''),
+    [q, search] = useState('')
+  const [layout, setLayout] = useState<'inline' | 'split'>('inline')
+  const [onlyNoted, setOnlyNoted] = useState(false)
+  const [rubyMode, setRubyMode] = useState<RubyMode>('kana')
+  const [quote, pick] = useState<{ id: string; text: string }>()
+  const rows = linesOf(song)
+  function update(fn: (comments: ReviewComment[]) => void) {
+    commit((d) => {
+      const s = d.songs.find((x) => x.id === song.id)
+      if (!s) return
+      fn(s.comments)
+      s.updatedAt = now()
+    })
+  }
+  const comments = song.comments.filter((c) => {
+    const line = findLine(song, c.lineId)
+    return (
+      (!status || status === c.status) &&
+      (!cat || cat === c.category) &&
+      [c.author, c.suggestion, c.body, c.quote, line?.code, line && textOf(line)]
+        .join(' ')
+        .toLowerCase()
+        .includes(q.toLowerCase())
+    )
+  })
+  const commentsByLine = new Map<string, ReviewComment[]>()
+  const unlinkedComments: ReviewComment[] = []
+  for (const c of comments) {
+    if (c.lineId === 'GLOBAL' || !findLine(song, c.lineId)) {
+      unlinkedComments.push(c)
+    } else {
+      const bucket = commentsByLine.get(c.lineId)
+      if (bucket) bucket.push(c)
+      else commentsByLine.set(c.lineId, [c])
+    }
+  }
+  const hasFilter = Boolean(status || cat || q.trim() || onlyNoted)
+  function listen(id: string, t?: number) {
+    const l = findLine(song, id)
+    if (l) jump(id)
+    const time = t ?? l?.timestamp
+    const el = audio.current
+    if (!el?.src) {
+      if (time !== undefined || !l) notify('请先在底部加载本地 Demo 音频')
+      return
+    }
+    if (time !== undefined) {
+      if (Number.isFinite(el.duration) && el.duration > 0 && time > el.duration) {
+        notify('该批注时间超出当前音频时长')
+        return
+      }
+      playAt(time)
+    }
+  }
+  async function merge(file: File) {
+    try {
+      if (file.size > MAX_IMPORT_BYTES) throw Error('批注文件过大（上限 2 MB）')
+      const json: unknown = JSON.parse(await file.text())
+      const root = json && typeof json === 'object' && !Array.isArray(json) ? (json as Record<string, unknown>) : undefined
+      const nestedSong =
+        root?.song && typeof root.song === 'object' && !Array.isArray(root.song)
+          ? (root.song as Record<string, unknown>)
+          : undefined
+      const incoming = Array.isArray(json)
+        ? json
+        : root && Array.isArray(root.comments)
+          ? root.comments
+          : nestedSong?.comments
+      if (!Array.isArray(incoming)) throw Error('批注 JSON 格式不正确')
+      if (incoming.length > MAX_IMPORT_COMMENTS) throw Error(`单次最多导入 ${MAX_IMPORT_COMMENTS} 条批注`)
+      if (!incoming.every(isValidComment)) throw Error('批注 JSON 格式不正确')
+      const sourceSongId = (typeof root?.songId === 'string' && root.songId) || (typeof nestedSong?.id === 'string' && nestedSong.id)
+      if (sourceSongId && sourceSongId !== song.id) throw Error('批注属于其他歌曲')
+      const sanitized = incoming.map(projectComment)
+      let added = 0
+      let applied = false
+      commit((d) => {
+        const s = d.songs.find((x) => x.id === song.id)
+        if (!s) return
+        applied = true
+        const lineTokens = new Map(
+          s.sections.flatMap((sec) => sec.lines).map((l) => [l.id, new Set(l.tokens.map((t) => t.id))])
+        )
+        const ids = new Set(s.comments.map((c) => c.id))
+        const content = new Set(s.comments.map(signature))
+        for (const c of sanitized) {
+          const key = signature(c)
+          if (ids.has(c.id) || content.has(key)) continue
+          const validLineTokens = c.lineId === 'GLOBAL' ? undefined : lineTokens.get(c.lineId)
+          if (validLineTokens && c.tokenIds) {
+            const filtered = c.tokenIds.filter((tid) => validLineTokens.has(tid))
+            if (filtered.length) c.tokenIds = filtered
+            else delete c.tokenIds
+          } else {
+            delete c.tokenIds
+          }
+          ids.add(c.id)
+          content.add(key)
+          s.comments.push(c)
+          added++
+        }
+        if (added > 0) s.updatedAt = now()
+      })
+      if (!applied) return notify('当前无法导入批注，请稍后重试')
+      notify('新增 ' + added + ' 条批注，跳过 ' + (sanitized.length - added) + ' 条重复项')
+    } catch (e) {
+      notify((e as Error).message)
+    }
+  }
+
+  function renderCard(c: ReviewComment, compact = false) {
+    const line = findLine(song, c.lineId)
+    return (
+      <article key={c.id} className={'comment' + (compact ? ' inlineComment' : '')}>
+        <header>
+          <strong>{cats[c.category]}</strong>
+          {c.author && <small>{c.author}</small>}
+          {compact && c.timestamp !== undefined && (
+            <button
+              className="inlineTime"
+              title="跳转到批注时间"
+              onClick={(e) => {
+                e.stopPropagation()
+                listen(c.lineId, c.timestamp)
+              }}
+            >
+              <Clock3 size={12} />
+              {formatTime(c.timestamp)}
+            </button>
+          )}
+          <button
+            className={'status push ' + c.status}
+            title={shared ? '批注状态' : '点击切换状态'}
+            disabled={shared}
+            onClick={(e) => {
+              e.stopPropagation()
+              update((list) => {
+                const item = list.find((x) => x.id === c.id)
+                if (!item) return
+                item.status = cycle[(cycle.indexOf(item.status) + 1) % 3]
+                item.updatedAt = now()
+              })
+            }}
+          >
+            {statuses[c.status]}
+          </button>
+        </header>
+        {!compact && (
+          <button className="reference" onClick={() => listen(c.lineId, c.timestamp)}>
+            {line ? line.code + ' · ' + textOf(line) : c.lineId === 'GLOBAL' ? '整曲' : '原行已删除'}
+            {c.timestamp !== undefined && (
+              <>
+                <Clock3 />
+                {formatTime(c.timestamp)}
+              </>
+            )}
+          </button>
+        )}
+        {c.quote && <p className="commentQuote">「{c.quote}」</p>}
+        {c.suggestion && <p className="suggestion">建议改为 {c.suggestion}</p>}
+        {c.body && <p>{c.body}</p>}
+        {!shared && (
+          <div className="flex commentActions">
+            <button
+              className="push"
+              title="编辑批注"
+              onClick={(e) => {
+                e.stopPropagation()
+                compose({ lineId: c.lineId, edit: c })
+              }}
+            >
+              <Pencil />
+            </button>
+            <button
+              title="删除批注"
+              className="danger"
+              onClick={(e) => {
+                e.stopPropagation()
+                if (confirm('删除这条批注？'))
+                  update((list) => {
+                    const idx = list.findIndex((x) => x.id === c.id)
+                    if (idx >= 0) list.splice(idx, 1)
+                  })
+              }}
+            >
+              <Trash2 />
+            </button>
+          </div>
+        )}
+      </article>
+    )
+  }
+
+  const filterControls = (
+    <>
+      <div className="segment">
+        {['', ...cycle].map((k) => (
+          <button key={k} className={status === k ? 'chosen' : ''} onClick={() => filter(k)}>
+            {statuses[k] || '全部'} {song.comments.filter((c) => !k || c.status === k).length}
+          </button>
+        ))}
+      </div>
+      <div className="flex filterInputs">
+        <select aria-label="批注类别" value={cat} onChange={(e) => category(e.target.value)}>
+          <option value="">全部类别</option>
+          {Object.entries(cats).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <Search value={q} change={search} placeholder="搜索批注、歌词或批阅人" />
+      </div>
+      <CheckBox label="仅看有批注" on={onlyNoted} change={setOnlyNoted} />
+    </>
+  )
+
+  return (
+    <>
+      <header className="reviewsTop">
+        <h2>后期批阅</h2>
+        <small>
+          {rows.length} 行 · {song.comments.length} 条批注
+        </small>
+        <span className="push" />
+        <div className="segment" role="group" aria-label="批注布局">
+          <button className={layout === 'inline' ? 'chosen' : ''} onClick={() => setLayout('inline')}>
+            同行
+          </button>
+          <button className={layout === 'split' ? 'chosen' : ''} onClick={() => setLayout('split')}>
+            分栏
+          </button>
+        </div>
+        <RubySwitch value={rubyMode} change={setRubyMode} />
+        {!shared && (
+          <>
+            <label className="upload border">
+              <Upload />
+              导入 JSON
+              <input
+                hidden
+                type="file"
+                accept=".json"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  if (file) void merge(file)
+                  e.target.value = ''
+                }}
+              />
+            </label>
+            <button
+              className="border"
+              onClick={() =>
+                downloadBlob(
+                  new Blob([JSON.stringify({ songId: song.id, comments: song.comments }, null, 2)], {
+                    type: 'application/json',
+                  }),
+                  song.title + '_批注.json'
+                )
+              }
+            >
+              <Download />
+              导出 JSON
+            </button>
+            <button className="border" onClick={() => copyText(buildReviewMarkdown(song), notify)}>
+              <Copy />
+              复制 Markdown 汇总
+            </button>
+          </>
+        )}
+        <button className="primary" onClick={() => compose({ lineId: 'GLOBAL' })}>
+          <MessageSquarePlus />
+          整曲批注
+        </button>
+      </header>
+      {layout === 'inline' ? (
+        <div className="reviewInlineWrap scroll">
+          <div className="reviewInlineBar flex wrap">{filterControls}</div>
+          {unlinkedComments.length > 0 && (
+            <section className="verse inlineUnlinked">
+              <header>
+                <b className="code">整曲 / 其他</b>
+                <small>{unlinkedComments.length} 条批注</small>
+              </header>
+              <div className="inlineUnlinkedGrid">{unlinkedComments.map((c) => renderCard(c, false))}</div>
+            </section>
+          )}
+          {song.sections.map((s) => {
+            const visibleLines = onlyNoted
+              ? s.lines.filter((l) => (commentsByLine.get(l.id)?.length || 0) > 0)
+              : s.lines
+            if (onlyNoted && visibleLines.length === 0) return null
+            return (
+              <section className="verse" key={s.id}>
+                <header>
+                  <b className="code">{s.code}</b>
+                  <strong>{s.label}</strong>
+                </header>
+                {visibleLines.map((l) => {
+                  const lineComments = commentsByLine.get(l.id) || []
+                  return (
+                    <div
+                      key={l.id}
+                      id={'row-' + l.id}
+                      className={
+                        'lyricRow reviewRowInline ' +
+                        (selected?.id === l.id ? 'selected ' : '') +
+                        (playingLine === l.id ? 'playing ' : '') +
+                        (lineComments.length ? 'hasInlineNotes' : '')
+                      }
+                      onClick={(e) => {
+                        if ((e.target as HTMLElement).closest('button, article')) return
+                        select(l.id)
+                        const text = selectedQuote(e.currentTarget)
+                        if (text) pick({ id: l.id, text })
+                        else {
+                          pick(undefined)
+                          if (audio.current?.src && l.timestamp !== undefined) playAt(l.timestamp)
+                        }
+                      }}
+                    >
+                      <div className="inlineLyricPane">
+                        <LineMeta line={l} />
+                        <RubyLine line={l} members={song.members} options={{ ...defaults, rubyMode }} />
+                        <button
+                          className={'inlineAddBtn ' + (quote?.id === l.id ? 'tint' : '')}
+                          title="批注此行或选中文字"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            compose({ lineId: l.id, quote: quote?.id === l.id ? quote.text : undefined })
+                          }}
+                        >
+                          <MessageSquarePlus />
+                          {quote?.id === l.id ? '引用' : ''}
+                        </button>
+                      </div>
+                      <div className="inlineNotesPane">
+                        {lineComments.map((c) => renderCard(c, true))}
+                      </div>
+                    </div>
+                  )
+                })}
+              </section>
+            )
+          })}
+          {hasFilter && comments.length === 0 && (
+            <p className="noHits" style={{ padding: '24px 0' }}>
+              暂无符合条件的批注
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="reviewBody">
+          <div className="reviewLyrics scroll">
+            {song.sections.map((s) => {
+              const visibleLines = onlyNoted
+                ? s.lines.filter((l) => (commentsByLine.get(l.id)?.length || 0) > 0)
+                : s.lines
+              if (onlyNoted && visibleLines.length === 0) return null
+              return (
+                <section className="verse" key={s.id}>
+                  <header>
+                    <b className="code">{s.code}</b>
+                    <strong>{s.label}</strong>
+                  </header>
+                  {visibleLines.map((l) => (
+                    <div
+                      key={l.id}
+                      id={'row-' + l.id}
+                      className={
+                        'lyricRow ' +
+                        (selected?.id === l.id ? 'selected ' : '') +
+                        (playingLine === l.id ? 'playing' : '')
+                      }
+                      onClick={(e) => {
+                        if ((e.target as HTMLElement).closest('button')) return
+                        select(l.id)
+                        const text = selectedQuote(e.currentTarget)
+                        if (text) pick({ id: l.id, text })
+                        else {
+                          pick(undefined)
+                          if (audio.current?.src && l.timestamp !== undefined) playAt(l.timestamp)
+                        }
+                      }}
+                    >
+                      <LineMeta line={l} />
+                      <RubyLine line={l} members={song.members} options={{ ...defaults, rubyMode }} />
+                      <button
+                        className={quote?.id === l.id ? 'tint' : ''}
+                        title="批注此行或选中文字"
+                        onClick={() =>
+                          compose({ lineId: l.id, quote: quote?.id === l.id ? quote.text : undefined })
+                        }
+                      >
+                        <MessageSquarePlus />
+                        {quote?.id === l.id
+                          ? '引用'
+                          : song.comments.filter((c) => c.lineId === l.id).length || ''}
+                      </button>
+                    </div>
+                  ))}
+                </section>
+              )
+            })}
+            {onlyNoted && commentsByLine.size === 0 && (
+              <p className="noHits" style={{ padding: '24px 0' }}>
+                暂无符合条件的批注行
+              </p>
+            )}
+          </div>
+          <aside className="comments">
+            <div className="filters">{filterControls}</div>
+            <div className="scroll notes">
+              {!comments.length && <p>暂无符合条件的批注</p>}
+              {comments.map((c) => renderCard(c, false))}
+            </div>
+          </aside>
+        </div>
+      )}
+    </>
+  )
+}

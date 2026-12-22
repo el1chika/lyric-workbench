@@ -1,0 +1,125 @@
+import { Fragment, type ReactNode } from 'react'
+import { getAssignmentStyle, getUniformLineAssign } from '../lib/assign'
+import { splitRubySegments, tokenRomaji } from '../lib/kana'
+import { VOCAL_MARK_LABELS } from '../lib/export'
+import type { LyricLine, Member } from '../types'
+
+import { CheckBox } from './ui'
+
+const rubyLabels = { kana: '假名', romaji: '罗马音', off: '关闭' }
+const displayLabels = { cn: '中文对照', colors: '歌割色块', marks: '演唱记号' }
+export type RubyMode = keyof typeof rubyLabels
+export type Display = { rubyMode: RubyMode } & Record<keyof typeof displayLabels, boolean>
+export const defaults: Display = { rubyMode: 'kana', cn: true, colors: true, marks: true }
+
+export function RubySwitch({ value, change }: { value: RubyMode; change: (mode: RubyMode) => void }) {
+  return (
+    <div className="rubySwitch segment" role="group" aria-label="顶部注音">
+      {(Object.keys(rubyLabels) as RubyMode[]).map((mode) => (
+        <button
+          key={mode}
+          type="button"
+          aria-pressed={value === mode}
+          className={value === mode ? 'chosen' : ''}
+          onClick={() => change(mode)}
+        >
+          {rubyLabels[mode]}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+export function DisplayControls({ options, set }: { options: Display; set: (next: Display) => void }) {
+  return (
+    <>
+      <RubySwitch value={options.rubyMode} change={(rubyMode) => set({ ...options, rubyMode })} />
+      {(Object.keys(displayLabels) as (keyof typeof displayLabels)[]).map((k) => (
+        <CheckBox key={k} label={displayLabels[k]} on={options[k]} change={(v) => set({ ...options, [k]: v })} />
+      ))}
+    </>
+  )
+}
+
+function paint(ids: string[] | undefined, members: Member[]) {
+  const { background, borderColor, names, isAll } = getAssignmentStyle(ids, members)
+  return {
+    title: names.join(' / ') || undefined,
+    className: background ? ' painted' + (isAll ? ' unison' : '') : '',
+    style: { background, borderColor },
+  }
+}
+
+export default function RubyLine({
+  line,
+  members,
+  options = defaults,
+  interactive = false,
+  tokenLevel = false,
+  badges,
+}: {
+  line: LyricLine
+  members: Member[]
+  options?: Display
+  interactive?: boolean
+  tokenLevel?: boolean
+  badges?: ReactNode
+}) {
+  const uniform = options.colors && !tokenLevel ? getUniformLineAssign(line.tokens) : undefined
+  const full = paint(uniform, members)
+  return (
+    <div className="lyric">
+      <div lang="ja" className={'jp' + (line.isEnglish ? ' en' : '')}>
+        <span {...full} className={'phrase' + full.className}>
+          {line.tokens.map((t, i) => {
+            const roman = options.rubyMode === 'romaji' ? tokenRomaji(t) : ''
+            const segments = options.rubyMode === 'kana' ? splitRubySegments(t.surface, t.reading) : [{text:t.surface,rt:roman}]
+            const part = paint(options.colors && !uniform ? t.assign : undefined, members)
+            return (
+              <Fragment key={t.id}>
+                <span
+                  {...part}
+                  className={'token' + (roman ? ' latinRuby' : '') + part.className}
+                  data-token={interactive ? i : undefined}
+                  role={interactive ? 'button' : undefined}
+                  tabIndex={interactive ? 0 : undefined}
+                  onKeyDown={
+                    interactive
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            e.currentTarget.click()
+                          }
+                        }
+                      : undefined
+                  }
+                >
+                  {segments.map((s, j) =>
+                    s.rt ? (
+                      <ruby key={j}>
+                        {s.text}
+                        <rt lang={roman ? 'ja-Latn' : 'ja'}>{s.rt}</rt>
+                      </ruby>
+                    ) : (
+                      s.text
+                    )
+                  )}
+                  {options.marks &&
+                    t.marks?.map((m) => (
+                      <sup className="mark" key={m} title={VOCAL_MARK_LABELS[m]?.label}>
+                        {VOCAL_MARK_LABELS[m]?.symbol}
+                      </sup>
+                    ))}
+                  {options.marks && t.breakAfter && <sup className="mark">/</sup>}
+                </span>
+                {line.lineBreakAfter?.includes(i) && i < line.tokens.length - 1 && <br />}
+              </Fragment>
+            )
+          })}
+        </span>
+        {badges}
+      </div>
+      {options.cn && line.translation && <div className="cn">{line.translation}</div>}
+    </div>
+  )
+}

@@ -1,0 +1,344 @@
+import { useEffect, useState, useRef } from 'react'
+import {
+  Pause,
+  Play,
+  FileAudio2,
+  Rewind,
+  FastForward,
+  Timer,
+  Repeat2,
+  X,
+  Volume2,
+  Volume1,
+  VolumeX,
+} from 'lucide-react'
+import { useStudio, editable, useWindowKey } from './ui'
+import { formatTime } from '../lib/kana'
+import { linesOf } from '../lib/song'
+
+export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) {
+  const { audio, song, shared, mode, selected, nextLine, stamp, notify } = useStudio()
+  const canShortcutStamp = mode === 'edit' || mode === 'booth'
+  const picker = useRef<HTMLInputElement>(null)
+  const [src, setSrc] = useState(''),
+    [name, setName] = useState('')
+  const [time, setTime] = useState(0),
+    [duration, setDuration] = useState(0),
+    [speed, setSpeed] = useState(1)
+  const [volume, setVolume] = useState(() => {
+    try {
+      const saved = localStorage.getItem('lyric_workbench_volume_v1')
+      const n = saved === null ? 1 : Number(saved)
+      return Number.isFinite(n) && n >= 0 && n <= 1 ? n : 1
+    } catch {
+      return 1
+    }
+  })
+  const [muted, setMuted] = useState(false)
+  const [a, setA] = useState<number>(),
+    [b, setB] = useState<number>()
+  const [playing, setPlaying] = useState(false)
+  const loopTargetRef = useRef<number | null>(null)
+  const loop = a !== undefined && b !== undefined
+  const lines = linesOf(song)
+    .filter((l) => l.timestamp !== undefined)
+    .sort((a, b) => a.timestamp! - b.timestamp!)
+  const current = playing && src ? lines.filter((l) => l.timestamp! <= time).at(-1)?.id : undefined
+  useEffect(() => {
+    onLine(current)
+  }, [current, onLine])
+  useEffect(() => {
+    const el = audio.current
+    if (!el) return
+    el.volume = volume
+    el.muted = muted
+  }, [audio, volume, muted, src])
+  useEffect(() => {
+    try {
+      localStorage.setItem('lyric_workbench_volume_v1', String(volume))
+    } catch {
+      // ignore storage errors
+    }
+  }, [volume])
+  useEffect(
+    () => () => {
+      if (src) URL.revokeObjectURL(src)
+    },
+    [src]
+  )
+  function readDuration(el: HTMLAudioElement) {
+    return Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0
+  }
+  function clearLoop() {
+    loopTargetRef.current = null
+    setA(undefined)
+    setB(undefined)
+  }
+  function seek(n: number, fromLoop = false) {
+    const el = audio.current
+    if (!src || !el || !Number.isFinite(n)) return
+    const target = duration > 0 ? Math.max(0, Math.min(n, duration)) : Math.max(0, n)
+    if (fromLoop) {
+      loopTargetRef.current = target
+    } else {
+      loopTargetRef.current = null
+      if (loop && (target < a - 0.05 || target > b + 0.05)) {
+        clearLoop()
+      }
+    }
+    el.currentTime = target
+  }
+  function toggle() {
+    const el = audio.current!
+    if (!src) return
+    if (el.paused) void el.play().catch(() => notify('无法播放，请检查音频格式'))
+    else el.pause()
+  }
+  useWindowKey((e) => {
+    if (!src || e.defaultPrevented) return
+    if (
+      e.code === 'Space' &&
+      e.target instanceof Element &&
+      e.target.closest('button,[role="button"],[role="checkbox"],a,summary')
+    )
+      return
+    if (editable(e.target) || document.querySelector('dialog[open]') || e.ctrlKey || e.metaKey || e.altKey)
+      return
+    if (e.code === 'Space' && !e.repeat) {
+      e.preventDefault()
+      toggle()
+    }
+    if (['ArrowLeft', 'ArrowRight'].includes(e.code)) {
+      const el = audio.current
+      if (!el) return
+      e.preventDefault()
+      seek(el.currentTime + (e.code === 'ArrowLeft' ? -5 : 5))
+    }
+  })
+  useEffect(() => {
+    if (!loop || !playing) return
+    const timer = setInterval(() => {
+      const el = audio.current
+      if (el && !el.seeking && (el.currentTime >= b || el.currentTime < a - 0.15)) {
+        loopTargetRef.current = a
+        el.currentTime = a
+      }
+    }, 20)
+    return () => clearInterval(timer)
+  }, [playing, a, b, audio, loop])
+  const pct = (s: number) => (duration ? (s / duration) * 100 : 0) + '%'
+  return (
+    <footer className="player">
+      <audio
+        src={src || undefined}
+        ref={audio}
+        onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => {
+          if (loop) {
+            seek(a, true)
+            void audio.current?.play().catch(() => notify('无法继续播放'))
+          }
+        }}
+        onSeeking={(e) => {
+          const cur = e.currentTarget.currentTime
+          if (loopTargetRef.current !== null && Math.abs(cur - loopTargetRef.current) <= 0.1) {
+            return
+          }
+          loopTargetRef.current = null
+          if (loop && (cur < a - 0.05 || cur > b + 0.05)) {
+            clearLoop()
+          }
+        }}
+        onSeeked={(e) => {
+          if (loopTargetRef.current !== null && Math.abs(e.currentTarget.currentTime - loopTargetRef.current) <= 0.1) {
+            loopTargetRef.current = null
+          }
+        }}
+        onDurationChange={(e) => setDuration(readDuration(e.currentTarget))}
+        onLoadedMetadata={(e) => {
+          setDuration(readDuration(e.currentTarget))
+          e.currentTarget.playbackRate = speed
+          e.currentTarget.volume = volume
+          e.currentTarget.muted = muted
+        }}
+        onError={() => src && notify('无法读取该音频，请尝试其他文件')}
+      />
+      <input
+        ref={picker}
+        hidden
+        type="file"
+        accept="audio/*,.mp3,.m4a,.wav"
+        onChange={(e) => {
+          const file = e.target.files?.[0]
+          if (!file) return
+          setPlaying(false)
+          setSrc(URL.createObjectURL(file))
+          setName(file.name)
+          setTime(0)
+          setDuration(0)
+          clearLoop()
+          e.target.value = ''
+        }}
+      />
+      <button
+        className="load border"
+        title={name || '选择本机音频，文件不会上传'}
+        onClick={() => picker.current?.click()}
+      >
+        <FileAudio2 />
+        <span>{name || '加载 Demo'}</span>
+      </button>
+      <div className="transport flex">
+        <button title="后退 5 秒 (←)" disabled={!src} onClick={() => seek(time - 5)}>
+          <Rewind />
+        </button>
+        <button
+          className="play"
+          disabled={!src}
+          title={playing ? '暂停 (Space)' : '播放 (Space)'}
+          onClick={toggle}
+        >
+          {playing ? <Pause /> : <Play />}
+        </button>
+        <button title="前进 5 秒 (→)" disabled={!src} onClick={() => seek(time + 5)}>
+          <FastForward />
+        </button>
+      </div>
+      <div className="progress flex">
+        <span>{formatTime(time)}</span>
+        <div className="track">
+          <div style={{ width: pct(time) }} />
+          {duration > 0 &&
+            [...lines, ...song.comments].map(
+              (x) =>
+                x.timestamp !== undefined &&
+                x.timestamp <= duration && (
+                  <i
+                    key={x.id}
+                    className={'body' in x ? 'noteTick' : ''}
+                    style={{ left: pct(x.timestamp) }}
+                  />
+                )
+            )}
+          {a !== undefined && <b style={{ left: pct(a), width: loop ? pct(b - a) : 2 }} />}
+          <input
+            type="range"
+            aria-label="播放进度"
+            min={0}
+            max={duration || 1}
+            step={0.01}
+            disabled={!src}
+            value={duration > 0 ? Math.min(time, duration) : time}
+            onChange={(e) => seek(+e.target.value)}
+          />
+        </div>
+        <span>{formatTime(duration)}</span>
+      </div>
+      <span className="playerBreak" aria-hidden="true" />
+      <div className="volume flex">
+        <button
+          type="button"
+          title={muted || volume === 0 ? '取消静音' : '静音'}
+          aria-label={muted || volume === 0 ? '取消静音' : '静音'}
+          aria-pressed={muted}
+          onClick={() => {
+            if (muted || volume === 0) {
+              setMuted(false)
+              if (volume === 0) setVolume(0.8)
+            } else {
+              setMuted(true)
+            }
+          }}
+        >
+          {muted || volume === 0 ? <VolumeX size={16} /> : volume < 0.5 ? <Volume1 size={16} /> : <Volume2 size={16} />}
+        </button>
+        <input
+          type="range"
+          aria-label="音量"
+          title={'音量 ' + Math.round((muted ? 0 : volume) * 100) + '%'}
+          min={0}
+          max={1}
+          step={0.02}
+          value={muted ? 0 : volume}
+          onChange={(e) => {
+            const v = +e.target.value
+            setVolume(v)
+            setMuted(v === 0)
+          }}
+        />
+      </div>
+      <select
+        aria-label="播放速度"
+        value={speed}
+        onChange={(e) => {
+          if (audio.current) audio.current.playbackRate = +e.target.value
+          setSpeed(+e.target.value)
+        }}
+      >
+        {[0.75, 0.85, 1, 1.1, 1.25].map((x) => (
+          <option key={x} value={x}>
+            {x}×
+          </option>
+        ))}
+      </select>
+      <div className="loop flex">
+        <Repeat2 />
+        <button
+          title={'设定 A ' + formatTime(a)}
+          className={a !== undefined ? 'active' : ''}
+          disabled={!duration}
+          onClick={() => {
+            if (!audio.current) return
+            loopTargetRef.current = null
+            setA(audio.current.currentTime)
+            setB(undefined)
+          }}
+        >
+          A
+        </button>
+        <button
+          title={'设定 B ' + formatTime(b)}
+          className={loop ? 'active' : ''}
+          disabled={a === undefined}
+          onClick={() => {
+            const el = audio.current
+            if (!el) return
+            const end = el.currentTime
+            if (end <= a!) return notify('B 点应晚于 A 点')
+            setB(end)
+            seek(a!, true)
+          }}
+        >
+          B
+        </button>
+        <button
+          title="清除循环"
+          disabled={a === undefined}
+          onClick={clearLoop}
+        >
+          <X size={14} />
+        </button>
+      </div>
+      {!shared && (
+        <button
+          className="tint stamp"
+          disabled={!selected || !duration}
+          aria-keyshortcuts={canShortcutStamp ? 'T' : undefined}
+          title={
+            '打点当前行 ' +
+            (selected?.code || '') +
+            (nextLine ? '，自动前进到 ' + nextLine.code : '') +
+            (canShortcutStamp ? ' (T)' : '')
+          }
+          onClick={() => stamp()}
+        >
+          <Timer />
+          打点 {selected?.code || '—'}
+          {nextLine && <span>→ 下一行</span>}
+        </button>
+      )}
+    </footer>
+  )
+}

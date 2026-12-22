@@ -1,0 +1,269 @@
+/* The offline exporter copies the sheet rules. Keep them independent of UI variables. */
+.sheetPaper,
+.sheetPaper * {
+  box-sizing: border-box;
+  print-color-adjust: exact;
+  -webkit-print-color-adjust: exact;
+}
+.sheetPaper {
+  width: 420mm;
+  height: 296.5mm;
+  background: white;
+  color: #1e2436;
+  font: 500 11.4pt/1.45 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei',
+    'Noto Sans SC', 'Hiragino Sans GB', system-ui, sans-serif;
+  display: flex;
+  flex-direction: column;
+  padding: 8mm 10mm 8mm;
+  overflow-wrap: anywhere;
+}
+.sheetPaper.a4 {
+  width: 210mm;
+  height: auto;
+  min-height: 296.8mm;
+  display: block;
+  padding: 10mm;
+}
+.sheetPaper header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1em;
+  padding: 0 0 0.6em;
+  border-bottom: 1.5pt solid #22283a;
+  color: #586075;
+  font-size: 0.9em;
+  margin-bottom: 1.2em;
+}
+.sheetPaper h1 {
+  font-size: 2em;
+  margin: 0;
+  color: #171c2f;
+  line-height: 1.28;
+  letter-spacing: -0.03em;
+}
+.sheetGrid {
+  display: grid;
+  flex: 1;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+  gap: 5mm;
+  align-items: stretch;
+}
+.sheetPaper.a4 .sheetGrid {
+  display: block;
+}
+.sheetPaper.a4 .sheetGrid aside {
+  display: block;
+  border: 0;
+  padding: 1.5em 0 0;
+}
+.sheetPaper.a4 .legend {
+  grid-template-columns: repeat(auto-fit, minmax(25mm, 1fr));
+  margin-top: 1em;
+  break-inside: avoid;
+}
+.sheetPaper.a4 .sheetNote {
+  font-size: 0.9em;
+  break-inside: avoid;
+}
+.sheetPaper.a4 h2 {
+  break-after: avoid;
+}
+.sheetPaper.a4 .cn {
+  font-size: 0.78em;
+}
+.sheetPaper.a4 .sheetLine {
+  padding-block: 0.22em;
+}
+.sheetGrid > * {
+  min-width: 0;
+}
+.sheetGrid section + section {
+  margin-top: 1.05em;
+}
+.sheetPaper h2 {
+  display: flex;
+  align-items: baseline;
+  background: #f0f2f7;
+  color: #21283e;
+  border-left: 0.24em solid #6764c3;
+  padding: 0.24em 0.6em;
+  gap: 0.85em;
+  font-size: 1.02em;
+  margin: 0 0 0.5em;
+  line-height: 1.35;
+}
+.sheetPaper h2 span {
+  font-size: 0.78em;
+  color: #5a6378;
+  font-weight: 500;
+}
+.sheetLine {
+  padding: 0.12em 0.46em;
+  break-inside: avoid;
+}
+.sheetLine.gap {
+  margin-top: 0.55em;
+}
+.sheetPaper .jp {
+  font: inherit;
+  font-family: 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', 'Yu Gothic', 'Noto Sans JP', 'PingFang SC',
+    'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  line-height: 1.9;
+  letter-spacing: 0;
+  white-space: pre-wrap;
+}
+.sheetPaper .jp.en {
+  font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC',
+    'Hiragino Sans GB', system-ui, sans-serif;
+  font-weight: 700;
+  font-style: italic;
+  line-height: 1.5;
+}
+.sheetPaper ruby {
+  ruby-align: center;
+  ruby-position: over;
+}
+.sheetPaper rt {
+  font-family: 'Hiragino Kaku Gothic ProN', 'Yu Gothic UI', 'Yu Gothic', 'Noto Sans JP', 'PingFang SC',
+    'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  font-size: 0.62em;
+  line-height: 1.2;
+  color: #464e62;
+  letter-spacing: 0;
+  font-weight: 550;
+  transform: translateY(-0.08em);
+}
+.sheetPaper rt[lang='ja-Latn'] {
+  font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC',
+    'Hiragino Sans GB', system-ui, sans-serif;
+  font-size: 0.56em;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  padding-inline: 0.2em;
+  transform: translateY(-0.1em);
+}
+.sheetPaper .token.latinRuby {
+  padding-inline: 0.08em;
+}
+.sheetPaper .cn {
+  font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC',
+    'Hiragino Sans GB', system-ui, sans-serif;
+  font-size: 0.65em;
+  line-height: 1.22;
+  color: #636b7f;
+  margin: 0;
+}
+.sheetPaper .painted {
+  font: inherit;
+  color: #202535;
+  padding: 0.08em 0.05em;
+  border-radius: 0.15em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.sheetPaper .unison {
+  border: 1px solid #d9be7a;
+}
+.sheetPaper .unison:before {
+  content: 'ALL';
+  font: bold 0.52em sans-serif;
+  vertical-align: middle;
+  color: #895c16;
+  margin: 0 0.25em;
+}
+.sheetPaper .mark {
+  font-size: 0.58em;
+  color: #b33459;
+  font-weight: 700;
+  line-height: 0;
+}
+.sheetPaper b {
+  display: inline-block;
+  background: #eeefff;
+  color: #4544aa;
+  font: bold 0.72em/1.55 sans-serif;
+  min-width: 1.55em;
+  text-align: center;
+  border-radius: 50%;
+  margin: 0 0.35em;
+  vertical-align: middle;
+}
+.sheetGrid aside {
+  display: flex;
+  flex-direction: column;
+  gap: 1em;
+  border-left: 1px solid #e2e3ed;
+  padding-left: 1em;
+}
+.sheetNote {
+  font-size: 0.78em;
+  margin: 0.9em 0;
+  line-height: 1.55;
+  color: #434c66;
+  white-space: pre-wrap;
+}
+.sheetNote div {
+  margin: 0.3em 0;
+  color: #22283a;
+}
+.sheetNote strong {
+  color: #474ba5;
+}
+.sheetPaper .legend {
+  display: grid;
+  gap: 0.6em;
+  margin-top: auto;
+}
+.sheetPaper .legend span {
+  font-size: 0.92em;
+  text-align: center;
+  padding: 0.45em 0.6em;
+  border-radius: 0.22em;
+  font-weight: 600;
+}
+@media print {
+  .sidebar,
+  .shade,
+  .player,
+  .top,
+  .exportPanel,
+  .toast,
+  dialog {
+    display: none !important;
+  }
+  html,
+  body,
+  #root,
+  .app,
+  .workspace,
+  main,
+  .view,
+  .sheetMode,
+  .stage,
+  .paperFrame,
+  .paperScale {
+    display: block !important;
+    position: static !important;
+    transform: none !important;
+    background: white !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    width: auto !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+  .sheetPaper.a4 {
+    min-height: 0;
+    width: auto;
+    padding: 0;
+    break-inside: auto;
+  }
+  .sheetPaper.a3 {
+    height: 296.5mm;
+    break-inside: avoid;
+    overflow: visible;
+  }
+}
