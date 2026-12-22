@@ -1,5 +1,6 @@
 appId: com.lyricworkbench.app
 productName: Lyric Workbench
+publish: null
 directories:
   output: release
   buildResources: build
