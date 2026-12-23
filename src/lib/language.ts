@@ -3,13 +3,13 @@ import { containsKanji } from './kana'
 
 export const SONG_LANGUAGE_LABELS: Record<SongLanguage, string> = {
   ja: '日文（自动假名）',
-  zh: '中文 / 粤语（单字）',
+  zh: '中文（单字）',
   en: '英文（按词）',
 }
 
 export const SONG_LANGUAGE_SHORT: Record<SongLanguage, string> = {
   ja: '日文',
-  zh: '中文/粤语',
+  zh: '中文',
   en: '英文',
 }
 

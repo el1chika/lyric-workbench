@@ -529,6 +529,11 @@ nav .current {
   box-shadow: 0 1px 4px #17204618;
   font-weight: 600;
 }
+.brushScope .chosen {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: #c8c6ff;
+}
 .brush {
   gap: 7px;
   padding: 13px 22px;
@@ -955,12 +960,23 @@ rt[lang='ja-Latn'] {
   padding: 0.1em 0.07em;
   border-radius: 0.2em;
 }
-.token[data-token]:hover {
-  outline: 1px solid #9593ff;
+.canvas:not(.paintLine) .token[data-token]:hover {
+  outline: 1.5px solid #8b88f6;
+}
+.canvas:not(.paintLine) .token[data-token]:hover:not(.painted) {
   background: var(--tint);
 }
-.painting .lyricRow {
+.painting.paintLine .lyricRow:hover .phrase {
+  outline: 1.5px dashed var(--accent);
+  outline-offset: 2px;
+  border-radius: 0.28em;
+}
+.painting .lyricRow,
+.painting .lyricRow * {
   user-select: none;
+  -webkit-user-select: none;
+}
+.painting .lyricRow {
   cursor: crosshair;
   touch-action: pan-y;
 }

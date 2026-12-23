@@ -443,6 +443,8 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     const i = Number(target.closest<HTMLElement>('[data-token]')?.dataset.token)
     if ((word && isNaN(i)) || target.closest('button')) return
     if (start) {
+      e.preventDefault()
+      window.getSelection()?.removeAllRanges()
       drag.current = uid()
       paintedDownRef.current = true
       if (target.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId)
@@ -453,7 +455,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     const lang = song.language || 'ja'
     const promptText =
       lang === 'zh'
-        ? '按中文/粤语单字重新切分并清理日语假名？将保留歌割、演唱记号和换行。'
+        ? '按中文单字重新切分并清理日语假名？将保留歌割、演唱记号和换行。'
         : lang === 'en'
           ? '按英文单词重新切分并清理假名？将保留歌割、演唱记号和换行。'
           : '按词库重新分词/注音？将重算手动读音，保留歌割、演唱记号和换行。'
@@ -490,10 +492,10 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     <>
       {allowAssignEdit && (
         <div className="brush flex">
-          <div className="segment">
-            {['整行上色', '按词上色'].map((label, i) => (
+          <div className="segment brushScope">
+            {['整行上色', song.language === 'zh' ? '按字上色' : '按词上色'].map((label, i) => (
               <button
-                key={label}
+                key={i}
                 className={+word === i ? 'chosen' : ''}
                 disabled={brushLocked}
                 onClick={() => {
@@ -658,7 +660,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
         </div>
       )}
       <div className="editing">
-        <div className={'canvas scroll ' + (painting ? 'painting' : '')}>
+        <div className={'canvas scroll ' + (painting ? (word ? 'painting paintWord' : 'painting paintLine') : '')}>
           <div className="score">
             <header className="scoreHeading">
               <h2>{canEditAssignOnly ? '歌割分词' : isReadOnlyMember ? '歌词浏览' : '歌词编辑'}</h2>
@@ -666,7 +668,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                 {song.sections.length} 段 · {linesOf(song).length} 行
               </small>
               <span className="push" />
-              <RubySwitch value={rubyMode} change={setRubyMode} />
+              {(!song.language || song.language === 'ja') && <RubySwitch value={rubyMode} change={setRubyMode} />}
               {allowFullEdit && (
                 <>
                   <button className="border" disabled={busy} onClick={refresh}>
@@ -731,6 +733,11 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                         (playingLine === l.id ? 'playing ' : '') +
                         (l.gapBefore ? 'gap' : '')
                       }
+                      onMouseDown={(e) => {
+                        if (painting && e.button === 0 && !(e.target as HTMLElement).closest('button')) {
+                          e.preventDefault()
+                        }
+                      }}
                       onPointerDown={(e) => paint(e, l.id, true)}
                       onPointerOver={(e) => paint(e, l.id, false)}
                       onClick={(e) => {
@@ -766,6 +773,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                         options={{ ...defaults, rubyMode }}
                         language={song.language}
                         interactive={allowTokenClick}
+                        focusable={!painting}
                         tokenLevel={word && painting}
                       />
                       {(allowFullEdit || canReview) && (

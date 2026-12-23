@@ -336,7 +336,7 @@ export default function SheetExportView() {
           </button>
         </div>
         <div className="toggles">
-          <DisplayControls options={o} set={set} />
+          <DisplayControls options={o} set={set} language={song.language} />
           <CheckBox label="批注清单" on={comments} change={showComments} />
           <CheckBox label="成员图例" on={legend} change={showLegend} />
         </div>

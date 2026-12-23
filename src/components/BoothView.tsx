@@ -61,7 +61,7 @@ export default function BoothView() {
             )}
           </div>
         )}
-        <DisplayControls options={options} set={set} />
+        <DisplayControls options={options} set={set} language={song.language} />
         <CheckBox label="时间码" on={times} change={show} />
         {!activeStamping && <CheckBox label="自动滚动" on={scroll} change={follow} />}
         <button className="border" onClick={() => layout(!dual)}>

@@ -31,10 +31,19 @@ export function RubySwitch({ value, change }: { value: RubyMode; change: (mode: 
   )
 }
 
-export function DisplayControls({ options, set }: { options: Display; set: (next: Display) => void }) {
+export function DisplayControls({
+  options,
+  set,
+  language,
+}: {
+  options: Display
+  set: (next: Display) => void
+  language?: SongLanguage
+}) {
+  const isJapanese = !language || language === 'ja'
   return (
     <>
-      <RubySwitch value={options.rubyMode} change={(rubyMode) => set({ ...options, rubyMode })} />
+      {isJapanese && <RubySwitch value={options.rubyMode} change={(rubyMode) => set({ ...options, rubyMode })} />}
       {(Object.keys(displayLabels) as (keyof typeof displayLabels)[]).map((k) => (
         <CheckBox key={k} label={displayLabels[k]} on={options[k]} change={(v) => set({ ...options, [k]: v })} />
       ))}
@@ -57,6 +66,7 @@ export default function RubyLine({
   options = defaults,
   language,
   interactive = false,
+  focusable = true,
   tokenLevel = false,
   badges,
 }: {
@@ -65,6 +75,7 @@ export default function RubyLine({
   options?: Display
   language?: SongLanguage
   interactive?: boolean
+  focusable?: boolean
   tokenLevel?: boolean
   badges?: ReactNode
 }) {
@@ -72,6 +83,8 @@ export default function RubyLine({
   const full = paint(uniform, members)
   const isZh = language === 'zh'
   const isEn = line.isEnglish || language === 'en'
+  const isJapanese = !language || language === 'ja'
+  const effectiveRubyMode: RubyMode = !isJapanese && options.rubyMode === 'romaji' ? 'kana' : options.rubyMode
   const rtLang = (roman: string) => (isZh ? 'zh-Latn' : roman ? 'ja-Latn' : 'ja')
   return (
     <div className="lyric">
@@ -81,8 +94,8 @@ export default function RubyLine({
       >
         <span {...full} className={'phrase' + full.className}>
           {line.tokens.map((t, i) => {
-            const roman = options.rubyMode === 'romaji' ? tokenRomaji(t) : ''
-            const segments = options.rubyMode === 'kana' ? splitRubySegments(t.surface, t.reading) : [{text:t.surface,rt:roman}]
+            const roman = effectiveRubyMode === 'romaji' ? tokenRomaji(t) : ''
+            const segments = effectiveRubyMode === 'kana' ? splitRubySegments(t.surface, t.reading) : [{text:t.surface,rt:roman}]
             const part = paint(options.colors && !uniform ? t.assign : undefined, members)
             return (
               <Fragment key={t.id}>
@@ -90,10 +103,10 @@ export default function RubyLine({
                   {...part}
                   className={'token' + (roman ? ' latinRuby' : '') + part.className}
                   data-token={interactive ? i : undefined}
-                  role={interactive ? 'button' : undefined}
-                  tabIndex={interactive ? 0 : undefined}
+                  role={interactive && focusable ? 'button' : undefined}
+                  tabIndex={interactive && focusable ? 0 : undefined}
                   onKeyDown={
-                    interactive
+                    interactive && focusable
                       ? (e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault()

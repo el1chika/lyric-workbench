@@ -177,7 +177,7 @@ function FullTokenPopover({ line, token, close }: TokenPopoverProps) {
             onChange={(e) => set({ ...t, surface: e.target.value })}
           />
         </Field>
-        <Field label={song.language === 'zh' ? '注音 / 粤拼（可选）' : '读音（含送假名）'}>
+        <Field label={song.language === 'zh' ? '注音（可选）' : '读音（含送假名）'}>
           <input
             lang={song.language === 'zh' ? 'zh-Latn' : 'ja'}
             value={t.reading || ''}

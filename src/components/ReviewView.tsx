@@ -425,7 +425,7 @@ export default function ReviewView() {
             分栏
           </button>
         </div>
-        <RubySwitch value={rubyMode} change={setRubyMode} />
+        {(!song.language || song.language === 'ja') && <RubySwitch value={rubyMode} change={setRubyMode} />}
         {!shared && !isMember && (
           <>
             {canEditFull && (
