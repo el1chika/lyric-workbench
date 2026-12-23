@@ -135,6 +135,7 @@ export function buildReviewMarkdown(song: Song): string {
     `共 ${sorted.length} 条 · 待处理 ${openN} · 已修改 ${modN} · 已确认 ${resN}`,
     '',
   ]
+  const memberNameMap = new Map(song.members.map((m) => [m.id, m.name]))
   sorted.forEach((c: ReviewComment, idx: number) => {
     const info = lineMap.get(c.lineId)
     const cat = COMMENT_CAT_LABELS[c.category] || '其他'
@@ -146,6 +147,10 @@ export function buildReviewMarkdown(song: Song): string {
         ? `${idx + 1}. **[${oneLine(info.section)}·${oneLine(info.code)}｜${cat}｜${st}${time}${who}]** ${oneLine(info.text)}`
         : `${idx + 1}. **[${c.lineId === 'GLOBAL' ? '整曲' : '原行已删除'}｜${cat}｜${st}${time}${who}]**`
     )
+    if (c.targetMemberIds?.length) {
+      const names = c.targetMemberIds.map((id) => memberNameMap.get(id) || id).map(oneLine)
+      out.push(`   - 针对成员：${names.join('、')}`)
+    }
     if (c.quote) out.push(`   - 针对：「${oneLine(c.quote)}」`)
     if (c.suggestion) out.push(`   - 建议：${oneLine(c.suggestion)}`)
     if (c.body) out.push(`   - 意见：${oneLine(c.body)}`)
@@ -153,12 +158,17 @@ export function buildReviewMarkdown(song: Song): string {
   return out.join('\n')
 }
 
+function stripSongForExport(song: Song) {
+  const { shareToken: _share, audioTracks: _audio, ...rest } = song
+  return rest
+}
+
 export function exportSongJson(song: Song, customDict?: CustomDictEntry[]) {
   const payload = {
     type: 'lyric-workbench-song',
     version: 1,
     exportedAt: new Date().toISOString(),
-    song: { ...song, shareToken: undefined },
+    song: stripSongForExport(song),
     customDict: customDict || [],
   }
   downloadBlob(
@@ -176,8 +186,8 @@ export function exportFullBackup(db: WorkbenchDB) {
     type: 'lyric-workbench-backup',
     version: 1,
     exportedAt: new Date().toISOString(),
-    groups: db.groups,
-    songs: db.songs.map((s) => ({ ...s, shareToken: undefined })),
+    groups: db.groups.map(({ llm: _llm, ...group }) => group),
+    songs: db.songs.map(stripSongForExport),
     customDict: db.customDict,
     settings: {
       reviewerName: db.settings.reviewerName,

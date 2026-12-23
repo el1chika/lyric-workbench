@@ -1,6 +1,7 @@
 import type { CustomDictEntry, LyricLine, LyricSection, SectionKind, Song, Token } from '../types'
 import { containsKanji } from './kana'
 import { kindLabels, linesOf, renumber, retokenize, textOf, uid } from './song'
+import { remapAssignVersions, syncActiveVersionFromTokens } from './assignVersions'
 
 export interface ProposedLine {
   jp: string
@@ -454,6 +455,8 @@ interface FlatProposedLine {
 interface StructurePlan {
   sections: LyricSection[]
   analysis: StructureDiffAnalysis
+  tokenMap: Map<string, string[]>
+  markMap: Map<string, string[]>
 }
 
 function weightedLcs(
@@ -668,10 +671,12 @@ function sliceParentTokens(
   parent: LyricLine,
   targetText: string,
   usedRanges: Range[] = []
-): Token[] {
+): { tokens: Token[]; assignOrigin: Map<string, string[]>; markOrigin: Map<string, string[]> } {
   const full = textOf(parent)
   const range = findSubstringRange(full, targetText, usedRanges)
-  if (!range) return []
+  const assignOrigin = new Map<string, string[]>()
+  const markOrigin = new Map<string, string[]>()
+  if (!range) return { tokens: [], assignOrigin, markOrigin }
   usedRanges.push(range)
   const { start: startIdx, end: endIdx } = range
   const out: Token[] = []
@@ -686,9 +691,16 @@ function sliceParentTokens(
     const surface = tk.surface.slice(sliceStart, sliceEnd)
     if (!surface) continue
     const fullMatch = sliceStart === 0 && sliceEnd === tk.surface.length
+    const newId = uid()
+    if (!assignOrigin.has(tk.id)) assignOrigin.set(tk.id, [])
+    assignOrigin.get(tk.id)!.push(newId)
+    if (sliceEnd === tk.surface.length) {
+      if (!markOrigin.has(tk.id)) markOrigin.set(tk.id, [])
+      markOrigin.get(tk.id)!.push(newId)
+    }
     out.push({
       ...tk,
-      id: uid(),
+      id: newId,
       surface,
       hasKanji: containsKanji(surface),
       reading: fullMatch ? tk.reading : undefined,
@@ -697,7 +709,7 @@ function sliceParentTokens(
       marks: fullMatch && tk.marks ? [...tk.marks] : undefined,
     })
   }
-  return out
+  return { tokens: out, assignOrigin, markOrigin }
 }
 
 type LinePlan =
@@ -883,6 +895,21 @@ function buildStructurePlan(
   const assignedSourceIds = new Set<string>()
   const usedParentRanges = new Map<string, Range[]>()
   const nextSections: LyricSection[] = []
+  const planTokenMap = new Map<string, string[]>()
+  const planMarkMap = new Map<string, string[]>()
+  const pushIds = (map: Map<string, string[]>, oldId: string, ids: string[]) => {
+    if (!map.has(oldId)) map.set(oldId, [])
+    const target = map.get(oldId)!
+    for (const id of ids) {
+      if (!target.includes(id)) target.push(id)
+    }
+  }
+  for (const item of existingFlat) {
+    for (const tk of item.line.tokens) {
+      planTokenMap.set(tk.id, [])
+      planMarkMap.set(tk.id, [])
+    }
+  }
 
   let exactCount = 0
   let modifiedCount = 0
@@ -909,12 +936,18 @@ function buildStructurePlan(
           modifiedCount++
           orig.isEnglish = /^[\x20-\x7e]+$/.test(pl.jp)
           const tokenToSource = new Map(orig.tokens.map((t) => [t.id, hit.id]))
-          retokenize(orig, fresh || fallbackTokens(pl.jp), true)
+          const remapped = retokenize(orig, fresh || fallbackTokens(pl.jp), true)
+          for (const [oldId, ids] of remapped.tokenMap) pushIds(planTokenMap, oldId, ids)
+          for (const [oldId, ids] of remapped.markMap) pushIds(planMarkMap, oldId, ids)
           for (const tok of orig.tokens) {
             if (tok.assign?.length && tokenToSource.has(tok.id)) assignedSourceIds.add(hit.id)
           }
         } else {
           exactCount++
+          for (const tok of orig.tokens) {
+            pushIds(planTokenMap, tok.id, [tok.id])
+            pushIds(planMarkMap, tok.id, [tok.id])
+          }
           if (lineHasAssign(orig)) assignedSourceIds.add(hit.id)
         }
         if (orig.timestamp !== undefined) timestampSourceIds.add(hit.id)
@@ -940,7 +973,7 @@ function buildStructurePlan(
 
         const ranges = usedParentRanges.get(parent.id) || []
         usedParentRanges.set(parent.id, ranges)
-        const sliced = sliceParentTokens(parent, pl.jp, ranges)
+        const { tokens: sliced, assignOrigin, markOrigin } = sliceParentTokens(parent, pl.jp, ranges)
         const tokenToSource = new Map(sliced.map((t) => [t.id, parent.id]))
         const line: LyricLine = {
           id: lineId,
@@ -952,7 +985,16 @@ function buildStructurePlan(
           isEnglish: /^[\x20-\x7e]+$/.test(pl.jp),
         }
         if (sliced.length && (fresh || sliced.map((t) => t.surface).join('') !== pl.jp)) {
-          retokenize(line, fresh || fallbackTokens(pl.jp), true)
+          const remapped = retokenize(line, fresh || fallbackTokens(pl.jp), true)
+          for (const [oldId, midIds] of assignOrigin) {
+            for (const midId of midIds) pushIds(planTokenMap, oldId, remapped.tokenMap.get(midId) || [])
+          }
+          for (const [oldId, midIds] of markOrigin) {
+            for (const midId of midIds) pushIds(planMarkMap, oldId, remapped.markMap.get(midId) || [])
+          }
+        } else {
+          for (const [oldId, ids] of assignOrigin) pushIds(planTokenMap, oldId, ids)
+          for (const [oldId, ids] of markOrigin) pushIds(planMarkMap, oldId, ids)
         }
         if (firstClaim && parent.timestamp !== undefined) timestampSourceIds.add(parent.id)
         for (const tok of line.tokens) {
@@ -979,10 +1021,12 @@ function buildStructurePlan(
         sources.forEach((p) => touchedSourceIds.add(p.id))
 
         const tokenToSource = new Map<string, string>()
+        const combinedToOrig = new Map<string, string>()
         const combinedTokens: Token[] = sources.flatMap((p) =>
           p.tokens.map((t) => {
             const id = uid()
             tokenToSource.set(id, p.id)
+            combinedToOrig.set(id, t.id)
             return {
               ...t,
               id,
@@ -1001,7 +1045,11 @@ function buildStructurePlan(
           gapBefore: primary.gapBefore,
           isEnglish: /^[\x20-\x7e]+$/.test(pl.jp),
         }
-        retokenize(line, fresh || fallbackTokens(pl.jp), true)
+        const remapped = retokenize(line, fresh || fallbackTokens(pl.jp), true)
+        for (const [midId, origId] of combinedToOrig) {
+          pushIds(planTokenMap, origId, remapped.tokenMap.get(midId) || [])
+          pushIds(planMarkMap, origId, remapped.markMap.get(midId) || [])
+        }
         if (tsSource) timestampSourceIds.add(tsSource.id)
         for (const tok of line.tokens) {
           const srcId = tokenToSource.get(tok.id)
@@ -1077,6 +1125,8 @@ function buildStructurePlan(
 
   return {
     sections: nextSections,
+    tokenMap: planTokenMap,
+    markMap: planMarkMap,
     analysis: {
       lineMatches,
       droppedLines,
@@ -1142,6 +1192,13 @@ export function applyStructureToSong(
   if (plan.sections.length > 0) {
     draft.sections = plan.sections
     renumber(draft)
+    const validTokenIds = new Set(linesOf(draft).flatMap((l) => l.tokens.map((t) => t.id)))
+    remapAssignVersions(draft, plan.tokenMap, {
+      markMap: plan.markMap,
+      skipVersionId: draft.activeAssignVersionId,
+      validTokenIds,
+    })
+    syncActiveVersionFromTokens(draft)
   }
 }
 

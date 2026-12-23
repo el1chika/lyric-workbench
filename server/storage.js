@@ -19,8 +19,9 @@ const isBoolean = (value) => typeof value === 'boolean'
 
 const validateMember = (member) => isRecord(member) && strings(member, ['id', 'name', 'color']) &&
   optional(member, ['shortName'])
-const validateGroup = (group) => isRecord(group) && strings(group, ['id', 'name', 'createdAt']) &&
-  optional(group, ['description']) && listOf(group.members, validateMember)
+export const validateGroup = (group) => isRecord(group) && strings(group, ['id', 'name', 'createdAt']) &&
+  optional(group, ['description']) && listOf(group.members, validateMember) &&
+  optional(group, ['llm'], (llm) => isRecord(llm) && optional(llm, ['endpoint', 'model']))
 const validateToken = (token) => isRecord(token) && strings(token, ['id', 'surface']) &&
   optional(token, ['reading', 'romaji']) && optional(token, ['hasKanji', 'breakAfter'], isBoolean) &&
   optional(token, ['assign', 'marks'], isStringList)
@@ -31,11 +32,16 @@ const validateLine = (line) => isRecord(line) && strings(line, ['id', 'code']) &
 const validateSection = (section) => isRecord(section) && strings(section, ['id', 'code', 'label']) &&
   ['verse', 'prechorus', 'chorus', 'bridge', 'outro', 'other'].includes(section.kind) &&
   optional(section, ['column'], (value) => [1, 2, 3].includes(value)) && listOf(section.lines, validateLine)
-const validateComment = (comment) => isRecord(comment) && strings(comment, ['id', 'lineId', 'body', 'createdAt']) &&
+export const validateComment = (comment) => isRecord(comment) && strings(comment, ['id', 'lineId', 'body', 'createdAt']) &&
   ['vocal', 'word', 'rhythm', 'mix', 'assign', 'other'].includes(comment.category) &&
   ['open', 'modified', 'resolved'].includes(comment.status) &&
-  optional(comment, ['quote', 'suggestion', 'author', 'updatedAt']) &&
-  optional(comment, ['timestamp'], isNumber) && optional(comment, ['tokenIds'], isStringList)
+  optional(comment, ['quote', 'suggestion', 'author', 'updatedAt', 'authorUserId', 'assignVersionId']) &&
+  optional(comment, ['timestamp'], isNumber) && optional(comment, ['tokenIds', 'targetMemberIds'], isStringList)
+const validateAssignVersion = (version) => isRecord(version) && strings(version, ['id', 'name', 'createdAt', 'updatedAt']) &&
+  [version.assignments, version.marks].every((map) => isRecord(map) && Object.values(map).every(isStringList))
+const validateTrack = (track) => isRecord(track) && strings(track, ['id', 'label', 'filename', 'uploadedAt']) &&
+  [track.bitrateKbps, track.sizeBytes].every(isRevision) && optional(track, ['sampleRate', 'channels', 'durationSec'], isNumber) &&
+  optional(track, ['isDefault'], isBoolean)
 
 export function validateDictionaryEntry(entry) {
   return isRecord(entry) && strings(entry, ['surface', 'reading']) &&
@@ -45,7 +51,10 @@ export function validateDictionaryEntry(entry) {
 export function validateSongShape(song) {
   return isRecord(song) && strings(song, ['id', 'groupId', 'title', 'createdAt', 'updatedAt']) &&
     optional(song, ['subtitle', 'version', 'musicalKey', 'notes', 'shareToken']) && optional(song, ['bpm'], isNumber) &&
-    listOf(song.members, validateMember) && listOf(song.sections, validateSection) && listOf(song.comments, validateComment)
+    listOf(song.members, validateMember) && listOf(song.sections, validateSection) && listOf(song.comments, validateComment) &&
+    optional(song, ['activeAssignVersionId']) && optional(song, ['order'], isNumber) &&
+    optional(song, ['assignVersions'], (value) => listOf(value, validateAssignVersion)) &&
+    optional(song, ['audioTracks'], (value) => listOf(value, validateTrack))
 }
 
 export function validateLibraryShape(db) {
@@ -79,7 +88,7 @@ export function probeUnixLock(socketPath, timeoutMs = 500) {
 // One writer per physical data directory, including dev servers on another port.
 // The OS releases the named pipe / Linux abstract socket even after a crash.
 export async function openLibrary(directory) {
-  fs.mkdirSync(directory, { recursive: true })
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
   const root = fs.realpathSync.native(directory)
   const win = process.platform === 'win32'
   const isUnixSocketFile = !win && process.platform !== 'linux'
@@ -117,7 +126,8 @@ export async function openLibrary(directory) {
   lock.unref()
   const file = path.join(root, 'db.json')
   const backup = file + '.bak'
-  const secretStore = createSecretStore(root)
+  const secretStore = createSecretStore(root, { scoped: process.env.AUTH_MODE === 'users' })
+  const scopedCache = new Map()
   let secretCache = { apiKey: '', apiKeyEndpoint: '', cipher: '' }
   let hasLegacyPlaintextKey = false
   const tempPath = (target) => target + '.' + randomUUID() + '.tmp'
@@ -164,6 +174,9 @@ export async function openLibrary(directory) {
     if (secretStore.hasSecretFile()) {
       hasLegacyPlaintextKey = false
       secretCache = secretStore.readSecret()
+      for (const scope of secretStore.listScopes()) {
+        if (scope !== 'global') scopedCache.set(scope, secretStore.readSecret(scope))
+      }
       return
     }
     const legacy = readRawDbFile()
@@ -198,6 +211,7 @@ export async function openLibrary(directory) {
     const { endpoint, model } = db.settings.llm
     return {
       ...db,
+      groups: db.groups.map((group) => group.llm ? { ...group, llm: { endpoint: group.llm.endpoint, model: group.llm.model } } : group),
       settings: {
         ...db.settings,
         llm: { endpoint, model, apiKey: '' },
@@ -205,10 +219,9 @@ export async function openLibrary(directory) {
     }
   }
   function redact(db) {
-    const { endpoint, model } = db.settings.llm
-    db.settings.llm = { endpoint, model, apiKey: '' }
-    for (const song of db.songs) delete song.shareToken
-    return db
+    const clean = stripSecretFields(db)
+    for (const song of clean.songs) delete song.shareToken
+    return clean
   }
   function writeDB(db) {
     if (!secretStore.hasSecretFile() && hasLegacyPlaintextKey && secretCache.apiKey) {
@@ -243,18 +256,28 @@ export async function openLibrary(directory) {
       writeDB(current)
     }
   }
-  function readLlmSecret() {
-    return { ...secretCache }
+  function readLlmSecret(scope = 'global') {
+    return { ...(scope === 'global' ? secretCache : scopedCache.get(scope) ?? { apiKey: '', apiKeyEndpoint: '', cipher: '' }) }
   }
-  function writeLlmSecret(apiKey, endpoint = '') {
-    secretCache = secretStore.writeSecret(apiKey, endpoint)
+  function writeLlmSecret(apiKey, endpoint = '', scope = 'global') {
+    if (scope !== 'global' && hasLegacyPlaintextKey && secretCache.apiKey) {
+      secretCache = secretStore.writeSecret(secretCache.apiKey, secretCache.apiKeyEndpoint)
+    }
+    const saved = secretStore.writeSecret(apiKey, endpoint, scope)
+    if (scope === 'global') secretCache = saved
+    else scopedCache.set(scope, saved)
     scrubLegacyKeyInDb()
-    return { ...secretCache }
+    return { ...saved }
   }
-  function clearLlmSecret() {
-    secretCache = secretStore.clearSecret()
-    scrubLegacyKeyInDb()
-    return { ...secretCache }
+  function clearLlmSecret(scope = 'global') {
+    const saved = secretStore.clearSecret(scope)
+    if (scope === 'global') {
+      secretCache = saved
+      scrubLegacyKeyInDb()
+    } else {
+      scopedCache.delete(scope)
+    }
+    return { ...saved }
   }
   function restoreBackup() {
     if (fs.existsSync(file)) {

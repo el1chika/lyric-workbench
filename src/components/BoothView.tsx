@@ -4,14 +4,20 @@ import { useStudio, CheckBox, LineMeta } from './ui'
 import RubyLine, { defaults, DisplayControls } from './RubyLine'
 
 export default function BoothView() {
-  const { song, playingLine, select, selected, audio, playAt, stamp, previousLine } = useStudio()
+  const { song, playingLine, select, selected, audio, playAt, stamp, previousLine, canEditLight } = useStudio()
   const [options, set] = useState({ ...defaults, cn: false })
-  const [dark, theme] = useState(true),
+  const [dark, theme] = useState(false),
     [dual, layout] = useState(false),
     [times, show] = useState(true),
     [scroll, follow] = useState(true),
     [stamping, setStamping] = useState(false)
   const [size, scale] = useState(34)
+
+  const activeStamping = canEditLight && stamping
+
+  useEffect(() => {
+    if (!canEditLight && stamping) setStamping(false)
+  }, [canEditLight, stamping])
 
   useEffect(() => {
     document.body.classList.toggle('booth-dark', dark)
@@ -19,7 +25,7 @@ export default function BoothView() {
   }, [dark])
 
   // While marking beats, the target line controls scrolling instead of the running playback clock.
-  const followId = stamping ? selected?.id : scroll ? playingLine : undefined
+  const followId = activeStamping ? selected?.id : scroll ? playingLine : undefined
   useEffect(() => {
     if (followId) document.getElementById('row-' + followId)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   }, [followId, dual])
@@ -27,35 +33,37 @@ export default function BoothView() {
   return (
     <>
       <div className="boothControls flex wrap">
-        <div className="stampControls flex">
-          <button
-            className={stamping ? 'primary' : 'border'}
-            aria-pressed={stamping}
-            onClick={() => setStamping(!stamping)}
-          >
-            <Timer />
-            打点模式
-          </button>
-          {stamping && (
+        {canEditLight && (
+          <div className="stampControls flex">
             <button
-              className="border"
-              disabled={!previousLine}
-              onClick={() => stamp(previousLine, true)}
-              title={
-                previousLine
-                  ? '用当前时间重打 ' + previousLine.code + ' (Shift+T)'
-                  : '用当前时间重打上一行 (Shift+T)'
-              }
-              aria-keyshortcuts="Shift+T"
+              className={activeStamping ? 'primary' : 'border'}
+              aria-pressed={activeStamping}
+              onClick={() => setStamping(!stamping)}
             >
-              <Undo2 />
-              {previousLine ? '重打 ' + previousLine.code : '重打上一行'} <kbd>Shift+T</kbd>
+              <Timer />
+              打点模式
             </button>
-          )}
-        </div>
+            {activeStamping && (
+              <button
+                className="border"
+                disabled={!previousLine}
+                onClick={() => stamp(previousLine, true)}
+                title={
+                  previousLine
+                    ? '用当前时间重打 ' + previousLine.code + ' (Shift+T)'
+                    : '用当前时间重打上一行 (Shift+T)'
+                }
+                aria-keyshortcuts="Shift+T"
+              >
+                <Undo2 />
+                {previousLine ? '重打 ' + previousLine.code : '重打上一行'} <kbd>Shift+T</kbd>
+              </button>
+            )}
+          </div>
+        )}
         <DisplayControls options={options} set={set} />
         <CheckBox label="时间码" on={times} change={show} />
-        {!stamping && <CheckBox label="自动滚动" on={scroll} change={follow} />}
+        {!activeStamping && <CheckBox label="自动滚动" on={scroll} change={follow} />}
         <button className="border" onClick={() => layout(!dual)}>
           {dual ? <Square /> : <Columns2 />}
           {dual ? '单栏' : '双栏'}
@@ -79,7 +87,7 @@ export default function BoothView() {
       </div>
       <div className="scroll boothScroll">
         <div
-          className={'boothText' + (dual ? ' dual' : '') + (stamping ? ' stampingMode' : '')}
+          className={'boothText' + (dual ? ' dual' : '') + (activeStamping ? ' stampingMode' : '')}
           style={{ fontSize: size }}
         >
           {song.sections.map((s) => (
@@ -105,13 +113,13 @@ export default function BoothView() {
                       className="cueBody"
                       onClick={() => {
                         select(line.id)
-                        if (!stamping && audio.current?.src && line.timestamp !== undefined) playAt(line.timestamp)
+                        if (!activeStamping && audio.current?.src && line.timestamp !== undefined) playAt(line.timestamp)
                       }}
                     >
-                      <LineMeta line={line} showTime={times} stamping={stamping} />
+                      <LineMeta line={line} showTime={times} stamping={activeStamping} />
                       <RubyLine line={line} members={song.members} options={options} />
                     </div>
-                    {stamping && (
+                    {activeStamping && (
                       <button
                         className={'quickStamp ' + (target ? 'primary' : 'border')}
                         title={'打点 ' + line.code + (target ? ' (T)' : '')}
@@ -130,7 +138,7 @@ export default function BoothView() {
           ))}
         </div>
       </div>
-      {stamping && (
+      {activeStamping && (
         <div className="boothTouchStampBar" role="region" aria-label="快捷打点栏">
           <button
             type="button"

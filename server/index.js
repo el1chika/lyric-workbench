@@ -21,7 +21,9 @@ import { inflateRawSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import kuromoji from 'kuromoji'
 import mammoth from 'mammoth'
-import { openLibrary, validateDictionaryEntry, validateLibraryShape, validateSongShape } from './storage.js'
+import { openLibrary, validateComment, validateDictionaryEntry, validateGroup, validateLibraryShape, validateSongShape } from './storage.js'
+import { canAccessGroup, canEditSongFull, canEditSongLight, canManageAudio, filterDbForUser, filterSongForUser, openAuth } from './auth.js'
+import { createAudioStore, isSafeAudioId, MAX_TRACKS, streamAudioFile } from './audio.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -38,6 +40,16 @@ const {
   clearLlmSecret,
   close: releaseLibrary,
 } = await openLibrary(DATA_DIR)
+let auth
+try { auth = openAuth(DATA_DIR) } catch (error) {
+  releaseLibrary()
+  throw error
+}
+const audio = createAudioStore(DATA_DIR)
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+const isManager = (user) => ['super_admin', 'group_admin'].includes(user?.role)
+const forbidden = (res) => res.status(403).json({ error: 'Forbidden' })
+const httpError = (status, message) => Object.assign(new Error(message), { status, publicMessage: message })
 
 export function migrateDatabaseFromFile(sourcePath) {
   if (typeof sourcePath !== 'string' || !sourcePath.trim()) {
@@ -60,7 +72,7 @@ export function migrateDatabaseFromFile(sourcePath) {
   }
   const current = readDB()
   const songs = parsed.songs.map((song) => {
-    const { shareToken: _shareToken, ...rest } = song
+    const { shareToken: _shareToken, audioTracks: _audioTracks, ...rest } = song
     return rest
   })
   const llm = parsed.settings.llm
@@ -183,7 +195,13 @@ app.use('/api', (req, res, next) => {
   const read = ['GET', 'HEAD'].includes(req.method)
   const guestComment = req.method === 'POST' && /^\/share\/[^/]+\/comments\/?$/i.test(req.path)
   const publicRoute = guestComment || (read && /^\/(?:health|share\/[^/]+)\/?$/i.test(req.path))
-  if (token && !publicRoute) {
+  const openAuthRoute = (read && /^\/auth\/me\/?$/i.test(req.path)) ||
+    (req.method === 'POST' && /^\/auth\/(?:login|logout)\/?$/i.test(req.path))
+  req.user = auth.authenticate(req)
+  if (auth.mode === 'users' && !publicRoute && !openAuthRoute && !req.user) {
+    return res.status(401).json({ error: 'Login required', authMode: 'users' })
+  }
+  if (auth.mode === 'local' && token && !publicRoute && !openAuthRoute) {
     const matches = (value) => {
       if (!value) return false
       const bytes = Buffer.from(value)
@@ -197,7 +215,8 @@ app.use('/api', (req, res, next) => {
       return res.status(401).json({ error: 'Admin token required' })
     }
   }
-  const parser = /^\/(?:db|parse-file)\/?$/i.test(req.path)
+  if (req.method === 'POST' && /^\/songs\/[^/]+\/audio\/?$/i.test(req.path)) return next()
+  const parser = /^\/(?:db|parse-file|songs\/[^/]+|groups(?:\/[^/]+)?|custom-dict)\/?$/i.test(req.path)
     ? largeBody
     : /^\/llm-structure\/?$/i.test(req.path)
       ? mediumBody
@@ -229,10 +248,37 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, timestamp: new Date().toISOString() })
 })
 
-function savedLlmSettings(db = readDB()) {
-  const endpoint = typeof db.settings.llm.endpoint === 'string' ? db.settings.llm.endpoint.trim() : ''
-  const model = typeof db.settings.llm.model === 'string' ? db.settings.llm.model : ''
-  const secret = readLlmSecret()
+app.get('/api/auth/me', (req, res) => res.json({ authMode: auth.mode, user: auth.mode === 'users' ? req.user : null }))
+app.post('/api/auth/login', (req, res) => {
+  if (auth.mode !== 'users') return res.status(404).json({ error: 'User authentication is disabled' })
+  res.json({ ok: true, user: auth.login(req, res) })
+})
+app.post('/api/auth/logout', (req, res) => {
+  if (auth.mode === 'users') auth.logout(req, res)
+  res.json({ ok: true })
+})
+app.post('/api/auth/password', (req, res) => {
+  if (auth.mode !== 'users') return res.status(404).json({ error: 'User authentication is disabled' })
+  auth.changePassword(req, res)
+  res.json({ ok: true })
+})
+
+const usersOnly = (_req, res, next) => auth.mode === 'users' ? next() : res.status(404).json({ error: 'User authentication is disabled' })
+app.get('/api/users', usersOnly, (req, res) => res.json({ users: auth.listUsers(req.user) }))
+app.post('/api/users', usersOnly, (req, res) => res.status(201).json({ ok: true, user: auth.createUser(req.user, req.body) }))
+app.patch('/api/users/:id', usersOnly, (req, res) => res.json({ ok: true, user: auth.updateUser(req.user, req.params.id, req.body) }))
+app.delete('/api/users/:id', usersOnly, (req, res) => {
+  auth.deleteUser(req.user, req.params.id)
+  res.json({ ok: true })
+})
+
+const groupScope = (id) => `group:${id}`
+function savedLlmSettings(db = readDB(), groupId) {
+  const llm = groupId === undefined ? db.settings.llm : db.groups.find((group) => group.id === groupId)?.llm
+  const secret = readLlmSecret(groupId === undefined ? 'global' : groupScope(groupId))
+  const endpoint = typeof llm?.endpoint === 'string' ? llm.endpoint.trim() :
+    (groupId !== undefined && !llm ? secret.apiKeyEndpoint : '')
+  const model = typeof llm?.model === 'string' ? llm.model : ''
   return {
     endpoint,
     model,
@@ -241,9 +287,9 @@ function savedLlmSettings(db = readDB()) {
   }
 }
 
-function keyStatus(llm) {
+function keyStatus(llm, group = false) {
   return {
-    hasApiKey: Boolean(llmConfig({}, llm).apiKey),
+    hasApiKey: group ? Boolean(llm.apiKey && llm.endpoint && llm.apiKeyEndpoint === llm.endpoint) : Boolean(llmConfig({}, llm).apiKey),
     hasStoredKey: Boolean(llm.apiKey),
     storedEndpointMatches: Boolean(
       llm.apiKey && llm.endpoint && (llm.apiKeyEndpoint ?? llm.endpoint) === llm.endpoint
@@ -268,15 +314,38 @@ function isValidLlmEndpoint(value) {
 
 app.get('/api/db/rev', (_req, res) => res.json({ rev: readDB().rev }))
 
+function projectGroup(group, db) {
+  const llm = savedLlmSettings(db, group.id)
+  const config = { endpoint: llm.endpoint, model: llm.model, apiKey: '', ...keyStatus(llm, true) }
+  return group.llm || config.hasStoredKey ? { ...group, llm: config } : group
+}
+
 // Full DB load
-app.get('/api/db', (_req, res) => {
+app.get('/api/db', (req, res) => {
   const db = readDB()
   const llm = savedLlmSettings(db)
-  db.settings.llm = { endpoint: db.settings.llm.endpoint, model: db.settings.llm.model, apiKey: '', ...keyStatus(llm) }
-  res.json(db)
+  const status = keyStatus(llm)
+  db.settings.llm = { endpoint: db.settings.llm.endpoint, model: db.settings.llm.model, apiKey: '', ...status,
+    ...(auth.mode === 'users' ? { hasGlobalFallback: Boolean(llmConfig({}, llm).endpoint && status.hasApiKey) } : {}) }
+  db.groups = db.groups.map((group) => projectGroup(group, db))
+  res.json(auth.mode === 'users' ? filterDbForUser(db, req.user) : db)
 })
 
+function managedLlmScope(req) {
+  if (!isManager(req.user)) throw httpError(403, 'Forbidden')
+  const id = req.query.groupId ?? req.body?.groupId
+  if (id === undefined) {
+    if (req.user.role !== 'super_admin') throw httpError(403, 'Forbidden')
+    return undefined
+  }
+  if (typeof id !== 'string' || !id) throw httpError(400, 'Invalid group ID')
+  if (!canAccessGroup(req.user, id)) throw httpError(403, 'Forbidden')
+  if (!readDB().groups.some((group) => group.id === id)) throw httpError(404, 'Group not found')
+  return id
+}
+
 app.put('/api/llm-key', (req, res) => {
+  const groupId = managedLlmScope(req)
   const body = req.body
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return res.status(400).json({ ok: false, error: '无效的请求参数' })
@@ -296,15 +365,16 @@ app.put('/api/llm-key', (req, res) => {
   if (!isValidLlmEndpoint(trimmedEndpoint)) {
     return res.status(400).json({ ok: false, error: '端点地址无效，请输入完整的 http:// 或 https:// 地址' })
   }
-  const saved = writeLlmSecret(trimmedKey, trimmedEndpoint)
-  const effective = savedLlmSettings()
-  res.json({ ok: true, ...keyStatus(effective), cipher: saved.cipher })
+  const saved = writeLlmSecret(trimmedKey, trimmedEndpoint, groupId === undefined ? 'global' : groupScope(groupId))
+  const effective = savedLlmSettings(readDB(), groupId)
+  res.json({ ok: true, ...keyStatus(effective, groupId !== undefined), cipher: saved.cipher })
 })
 
-app.delete('/api/llm-key', (_req, res) => {
-  clearLlmSecret()
-  const effective = savedLlmSettings()
-  res.json({ ok: true, ...keyStatus(effective) })
+app.delete('/api/llm-key', (req, res) => {
+  const groupId = managedLlmScope(req)
+  clearLlmSecret(groupId === undefined ? 'global' : groupScope(groupId))
+  const effective = savedLlmSettings(readDB(), groupId)
+  res.json({ ok: true, ...keyStatus(effective, groupId !== undefined) })
 })
 
 const validKnownComments = (value) => value === undefined ||
@@ -345,6 +415,7 @@ function checkSongRevision(req, res, rev) {
 
 // Replace/save full DB (convenient for local-first workbench)
 app.put('/api/db', (req, res) => {
+  if (req.user.role !== 'super_admin') return forbidden(res)
   const body = req.body
   if (!validateLibraryShape(body) || !validKnownComments(body.knownComments)) {
     return res.status(400).json({ error: 'Invalid library' })
@@ -368,6 +439,7 @@ app.put('/api/db', (req, res) => {
   for (const song of body.songs) {
     const stored = storedSongs.get(song.id)
     song.shareToken = stored?.shareToken
+    song.audioTracks = stored?.audioTracks
     mergeComments(song, stored, known, added)
   }
   let savedSecret = readLlmSecret()
@@ -379,6 +451,10 @@ app.put('/api/db', (req, res) => {
     savedSecret = writeLlmSecret(savedSecret.apiKey, savedSecret.apiKeyEndpoint)
   }
   writeDB(body)
+  const remaining = new Set(body.songs.map((song) => song.id))
+  for (const oldSong of previous.songs) if (!remaining.has(oldSong.id)) audio.deleteSongAudioDir(oldSong.id)
+  const remainingGroups = new Set(body.groups.map((group) => group.id))
+  for (const oldGroup of previous.groups) if (oldGroup.id && !remainingGroups.has(oldGroup.id)) clearLlmSecret(groupScope(oldGroup.id))
   const effectiveLlm = {
     endpoint,
     model,
@@ -390,21 +466,28 @@ app.put('/api/db', (req, res) => {
 
 // Song upsert
 app.put('/api/songs/:id', (req, res) => {
+  if (!isManager(req.user)) return forbidden(res)
   const body = req.body
   if (!validateSongShape(body) || body.id !== req.params.id || !validKnownComments(body.knownComments)) {
     return res.status(400).json({ error: 'Invalid song' })
   }
   const db = readDB()
-  if (!checkSongRevision(req, res, db.rev)) return
   const { rev: _rev, knownComments, ...song } = body
   const idx = db.songs.findIndex((s) => s.id === req.params.id)
   const stored = db.songs[idx]
+  if (!canEditSongFull(req.user, song) || (stored && !canEditSongFull(req.user, stored))) return forbidden(res)
+  if (auth.mode === 'users' && !db.groups.some((group) => group.id === song.groupId)) return res.status(400).json({ error: 'Invalid song group' })
+  if (!checkSongRevision(req, res, db.rev)) return
+  if (auth.mode === 'users' && !song.comments.every((c) => validCommentTargets(c.targetMemberIds, song))) {
+    return res.status(400).json({ error: 'Invalid targetMemberIds' })
+  }
   const added = []
   mergeComments(song, stored, knownComments === undefined ? undefined : new Set(knownComments), added)
   const updatedAt = new Date().toISOString()
   if (!stored || updatedAt > stored.updatedAt) song.updatedAt = updatedAt
   else song.updatedAt = stored.updatedAt
   song.shareToken = stored?.shareToken
+  song.audioTracks = stored?.audioTracks
   db.rev++
   if (idx >= 0) db.songs[idx] = song
   else db.songs.push(song)
@@ -414,18 +497,355 @@ app.put('/api/songs/:id', (req, res) => {
 
 // Song delete
 app.delete('/api/songs/:id', (req, res) => {
+  if (!isManager(req.user)) return forbidden(res)
   const db = readDB()
+  const song = db.songs.find((s) => s.id === req.params.id)
+  if (song && !canEditSongFull(req.user, song)) return forbidden(res)
+  if (!song && auth.mode === 'users') return res.status(404).json({ error: 'Song not found' })
   if (!checkSongRevision(req, res, db.rev)) return
   db.rev++
   db.songs = db.songs.filter((s) => s.id !== req.params.id)
   writeDB(db)
+  if (song) audio.deleteSongAudioDir(song.id)
   res.json({ ok: true, rev: db.rev })
 })
 
-// Share token generator & lookup
-app.post('/api/songs/:id/share', (req, res) => {
+function getScopedSong(db, id, user, authorize) {
+  const song = db.songs.find((row) => row.id === id)
+  if (!song) throw httpError(404, 'Song not found')
+  if (!authorize(user, song)) throw httpError(403, 'Forbidden')
+  return song
+}
+
+function touchSong(song) {
+  const previous = Date.parse(song.updatedAt) || 0
+  song.updatedAt = new Date(Math.min(8.64e15, Math.max(Date.now(), previous + 1))).toISOString()
+  return song.updatedAt
+}
+
+function commitLibrary(db) {
+  db.rev++
+  writeDB(db)
+  return db.rev
+}
+
+function groupPayload(input, id, previous) {
+  const fields = input?.group ?? input
+  if (!isRecord(fields)) throw httpError(400, 'Invalid group')
+  const group = {
+    id, name: fields.name ?? previous?.name,
+    description: Object.hasOwn(fields, 'description') ? fields.description : previous?.description,
+    members: fields.members ?? previous?.members,
+    createdAt: previous?.createdAt ?? fields.createdAt ?? new Date().toISOString(),
+    llm: previous?.llm,
+  }
+  if (fields.llm !== undefined) {
+    if (!isRecord(fields.llm)) throw httpError(400, 'Invalid group LLM settings')
+    const { endpoint = '', model = '' } = fields.llm
+    if (typeof endpoint !== 'string' || !isValidLlmEndpoint(endpoint.trim()) || typeof model !== 'string') {
+      throw httpError(400, 'Invalid group LLM settings')
+    }
+    group.llm = { endpoint: endpoint.trim(), model: model.trim() }
+  }
+  if (!validateGroup(group) || !group.name.trim() || new Set(group.members.map(({ id: memberId }) => memberId)).size !== group.members.length) {
+    throw httpError(400, 'Invalid group')
+  }
+  return group
+}
+
+app.post('/api/groups', (req, res) => {
+  if (req.user.role !== 'super_admin') return forbidden(res)
   const db = readDB()
-  const song = db.songs.find((s) => s.id === req.params.id)
+  const id = (req.body?.group ?? req.body)?.id ?? crypto.randomUUID()
+  if (typeof id !== 'string' || !id || id.length > 200) throw httpError(400, 'Invalid group ID')
+  if (db.groups.some((group) => group.id === id)) throw httpError(409, 'Group already exists')
+  const group = groupPayload(req.body, id)
+  db.groups.push(group)
+  res.status(201).json({ ok: true, rev: commitLibrary(db), group: projectGroup(group, db) })
+})
+
+function syncGroupSongs(db, group) {
+  const members = new Set(group.members.map(({ id }) => id))
+  function pruneAssignments(ids) { return ids.filter((id) => id === 'ALL' || members.has(id)) }
+  const songs = db.songs.filter((song) => song.groupId === group.id)
+  for (const song of songs) {
+    song.members = group.members
+    for (const section of song.sections) for (const line of section.lines) for (const token of line.tokens) {
+      if (token.assign) token.assign = pruneAssignments(token.assign)
+    }
+    for (const version of song.assignVersions ?? []) {
+      version.assignments = Object.fromEntries(Object.entries(version.assignments).map(([id, value]) => [id, pruneAssignments(value)]))
+    }
+    // An empty recipient list means public. Never turn a formerly private comment public.
+    song.comments = song.comments.filter((comment) => {
+      if (!comment.targetMemberIds?.length) return true
+      comment.targetMemberIds = comment.targetMemberIds.filter((id) => members.has(id))
+      return comment.targetMemberIds.length > 0
+    })
+    touchSong(song)
+  }
+  return songs
+}
+
+app.put('/api/groups/:id', (req, res) => {
+  const { id } = req.params
+  if (!isManager(req.user) || !canAccessGroup(req.user, id)) return forbidden(res)
+  const db = readDB()
+  const index = db.groups.findIndex((group) => group.id === id)
+  if (index < 0) throw httpError(404, 'Group not found')
+  const group = groupPayload(req.body, id, db.groups[index])
+  db.groups[index] = group
+  const songs = req.body?.syncSongs === true ? syncGroupSongs(db, group) : undefined
+  res.json({ ok: true, rev: commitLibrary(db), group: projectGroup(group, db), songs })
+})
+
+app.delete('/api/groups/:id', (req, res) => {
+  if (req.user.role !== 'super_admin') return forbidden(res)
+  const { id } = req.params
+  const db = readDB()
+  if (!db.groups.some((group) => group.id === id)) throw httpError(404, 'Group not found')
+  const removed = db.songs.filter((song) => song.groupId === id)
+  db.groups = db.groups.filter((group) => group.id !== id)
+  db.songs = db.songs.filter((song) => song.groupId !== id)
+  const rev = commitLibrary(db)
+  clearLlmSecret(groupScope(id))
+  for (const song of removed) audio.deleteSongAudioDir(song.id)
+  res.json({ ok: true, rev })
+})
+
+app.put('/api/custom-dict', (req, res) => {
+  if (!isManager(req.user)) return forbidden(res)
+  const { customDict } = req.body ?? {}
+  if (!Array.isArray(customDict) || !customDict.every(validateDictionaryEntry)) throw httpError(400, 'Invalid custom dictionary')
+  const db = readDB()
+  if (!checkSongRevision(req, res, db.rev)) return
+  db.customDict = customDict
+  res.json({ ok: true, rev: commitLibrary(db), customDict })
+})
+
+function orderedSubset(list, ids) {
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string') || new Set(ids).size !== ids.length) {
+    throw httpError(400, 'Invalid order')
+  }
+  const index = new Map(list.map((row) => [row.id, row]))
+  if (ids.some((id) => !index.has(id))) throw httpError(400, 'Invalid order ID')
+  const requested = new Set(ids)
+  return [...ids.map((id) => index.get(id)), ...list.filter((row) => !requested.has(row.id))]
+}
+
+app.put('/api/library/order', (req, res) => {
+  if (!isManager(req.user)) return forbidden(res)
+  if (!isRecord(req.body)) throw httpError(400, 'Invalid order')
+  const { groupIds, songOrderByGroup } = req.body
+  if (groupIds !== undefined && req.user.role !== 'super_admin') return forbidden(res)
+  if (songOrderByGroup !== undefined && !isRecord(songOrderByGroup)) throw httpError(400, 'Invalid song order')
+  const db = readDB()
+  if (groupIds !== undefined) db.groups = orderedSubset(db.groups, groupIds)
+  for (const [groupId, ids] of Object.entries(songOrderByGroup ?? {})) {
+    if (!canAccessGroup(req.user, groupId)) return forbidden(res)
+    if (!db.groups.some((group) => group.id === groupId)) throw httpError(400, 'Invalid group ID')
+    const ordered = orderedSubset(db.songs.filter((song) => song.groupId === groupId), ids)
+    ordered.forEach((song, index) => { song.order = index })
+    // Preserve the positions of other groups' songs in the underlying array.
+    let i = 0
+    db.songs = db.songs.map((song) => song.groupId === groupId ? ordered[i++] : song)
+  }
+  res.json({ ok: true, rev: commitLibrary(db) })
+})
+
+const COMMENT_EDIT_FIELDS = ['body', 'suggestion', 'quote', 'category', 'timestamp', 'targetMemberIds']
+function validCommentTargets(value, song) {
+  return value === undefined || Array.isArray(value) && value.every((id) => typeof id === 'string' && song.members.some((member) => member.id === id))
+}
+
+function validCommentContent(comment) {
+  return (comment.body.trim() || comment.suggestion?.trim()) && (comment.timestamp === undefined || comment.timestamp >= 0) &&
+    ['body', 'suggestion', 'quote'].every((name) => (comment[name]?.length ?? 0) <= (name === 'body' ? 10_000 : 2000))
+}
+
+function validateScopedComment(comment, song) {
+  const line = song.sections.flatMap((section) => section.lines).find((row) => row.id === comment.lineId)
+  return validateComment(comment) && validCommentContent(comment) && (line || comment.lineId === 'GLOBAL') &&
+    (!comment.tokenIds?.length || comment.tokenIds.every((id) => line?.tokens.some((token) => token.id === id))) &&
+    validCommentTargets(comment.targetMemberIds, song) &&
+    (comment.assignVersionId === undefined || song.assignVersions?.some(({ id }) => id === comment.assignVersionId))
+}
+
+app.post('/api/songs/:id/comments', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canEditSongLight)
+  if (!isRecord(req.body)) throw httpError(400, 'Invalid comment')
+  if (song.comments.length >= 500) throw httpError(409, 'Song comment limit reached')
+  const fields = pick(req.body, [...COMMENT_EDIT_FIELDS, 'lineId', 'tokenIds', 'assignVersionId'])
+  const comment = {
+    body: '', category: 'other', ...fields, id: crypto.randomUUID(), status: 'open',
+    author: auth.mode === 'users' ? req.user.displayName : (typeof req.body.author === 'string' ? req.body.author : '审校'),
+    ...(auth.mode === 'users' ? { authorUserId: req.user.id } : {}), createdAt: touchSong(song),
+  }
+  if (!validateScopedComment(comment, song)) throw httpError(400, 'Invalid comment or targetMemberIds')
+  song.comments.push(comment)
+  res.status(201).json({ ok: true, rev: commitLibrary(db), comment })
+})
+
+app.patch('/api/songs/:id/comments/:commentId', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canEditSongLight)
+  const index = song.comments.findIndex(({ id }) => id === req.params.commentId)
+  if (index < 0) throw httpError(404, 'Comment not found')
+  const current = song.comments[index]
+  if (!isRecord(req.body)) throw httpError(400, 'Invalid comment')
+  const own = req.user.role !== 'reviewer' || current.authorUserId === req.user.id
+  const fields = [...COMMENT_EDIT_FIELDS, 'status']
+  if (!own && Object.keys(req.body).some((key) => key !== 'status')) return forbidden(res)
+  const updated = { ...current, ...pick(req.body, fields), updatedAt: touchSong(song) }
+  if (updated.timestamp === null) delete updated.timestamp
+  // Old/imported comments may still reference lines, tokens or versions which no
+  // longer exist. PATCH cannot edit those links; do not revalidate them here.
+  if (!validateComment(updated) || (Object.hasOwn(req.body, 'targetMemberIds') && !validCommentTargets(updated.targetMemberIds, song)) ||
+    (Object.keys(req.body).some((key) => COMMENT_EDIT_FIELDS.includes(key)) && !validCommentContent(updated))) {
+    throw httpError(400, 'Invalid comment or targetMemberIds')
+  }
+  song.comments[index] = updated
+  res.json({ ok: true, rev: commitLibrary(db), comment: updated })
+})
+
+app.delete('/api/songs/:id/comments/:commentId', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canEditSongLight)
+  const comment = song.comments.find(({ id }) => id === req.params.commentId)
+  if (!comment) throw httpError(404, 'Comment not found')
+  if (req.user.role === 'reviewer' && comment.authorUserId !== req.user.id) return forbidden(res)
+  song.comments = song.comments.filter((row) => row !== comment)
+  touchSong(song)
+  res.json({ ok: true, rev: commitLibrary(db) })
+})
+
+const vocalMarks = new Set(['breath', 'break', 'sustain', 'emphasis', 'whisper'])
+app.patch('/api/songs/:id/reviewer-edits', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canEditSongLight)
+  if (!isRecord(req.body)) throw httpError(400, 'Invalid reviewer edits')
+  const { tokenEdits = [], lineTimestamps = [] } = req.body
+  if (!Array.isArray(tokenEdits) || !Array.isArray(lineTimestamps)) throw httpError(400, 'Invalid reviewer edits')
+  const lines = new Map(song.sections.flatMap(({ lines }) => lines).map((line) => [line.id, line]))
+  const version = song.assignVersions?.find(({ id }) => id === song.activeAssignVersionId)
+  let marksChanged = false
+  for (const edit of tokenEdits) {
+    const token = lines.get(edit?.lineId)?.tokens.find(({ id }) => id === edit?.tokenId)
+    if (!token || !isRecord(edit) || ['reading', 'romaji'].some((key) => edit[key] !== undefined && typeof edit[key] !== 'string') ||
+      (edit.marks !== undefined && (!Array.isArray(edit.marks) || !edit.marks.every((mark) => vocalMarks.has(mark))))) throw httpError(400, 'Invalid token edit')
+    for (const key of ['reading', 'romaji']) if (edit[key] !== undefined) token[key] = edit[key]
+    if (edit.marks !== undefined) {
+      token.marks = [...new Set(edit.marks)]
+      if (version) {
+        if (token.marks.length) Object.defineProperty(version.marks, token.id, { value: token.marks, enumerable: true, writable: true, configurable: true })
+        else delete version.marks[token.id]
+        marksChanged = true
+      }
+    }
+  }
+  for (const update of lineTimestamps) {
+    const line = lines.get(update?.lineId)
+    if (!line || (update.timestamp !== null && !(Number.isFinite(update.timestamp) && update.timestamp >= 0))) throw httpError(400, 'Invalid line timestamp')
+    if (update.timestamp === null) delete line.timestamp
+    else line.timestamp = update.timestamp
+  }
+  const updatedAt = touchSong(song)
+  if (marksChanged) version.updatedAt = updatedAt
+  res.json({ ok: true, rev: commitLibrary(db), song: filterSongForUser(song, req.user) })
+})
+
+function chooseDefault(tracks, selected) {
+  const defaultId = selected ?? tracks.find((track) => track.isDefault)?.id ?? tracks[0]?.id
+  for (const track of tracks) track.isDefault = track.id === defaultId
+}
+
+app.post('/api/songs/:id/audio', async (req, res) => {
+  const id = req.params.id
+  const before = getScopedSong(readDB(), id, req.user, canManageAudio)
+  if ((before.audioTracks?.length ?? 0) >= MAX_TRACKS) throw httpError(409, 'Song audio track limit reached')
+  const pending = await audio.receive(req, res, id)
+  try {
+    if (req.aborted || res.destroyed) return
+    // Upload and transcoding take time: recheck session, song and cap on the latest DB.
+    const user = auth.authenticate(req)
+    if (!user) return res.status(401).json({ error: 'Login required', authMode: 'users' })
+    const db = readDB()
+    const song = getScopedSong(db, id, user, canManageAudio)
+    if (song.createdAt !== before.createdAt) throw httpError(409, 'Song changed during upload')
+    const audioTracks = song.audioTracks ??= []
+    if (audioTracks.length >= MAX_TRACKS) throw httpError(409, 'Song audio track limit reached')
+    const track = pending.track
+    audioTracks.push(track)
+    chooseDefault(audioTracks, track.isDefault ? track.id : undefined)
+    pending.commit()
+    let rev
+    try {
+      touchSong(song)
+      rev = commitLibrary(db)
+    } catch (error) {
+      // The primary DB may already be committed if only the backup rename failed.
+      if (!readDB().songs.find((row) => row.id === id)?.audioTracks?.some((row) => row.id === track.id)) audio.deleteTrackFile(id, track.id)
+      throw error
+    }
+    res.status(201).json({ ok: true, rev, track, audioTracks })
+  } finally { pending.cleanup() }
+})
+
+function findTrack(song, id) {
+  const track = song.audioTracks?.find((row) => row.id === id)
+  if (!track || !isSafeAudioId(id)) throw httpError(404, 'Audio track not found')
+  return track
+}
+
+app.patch('/api/songs/:id/audio/:trackId', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canManageAudio)
+  const track = findTrack(song, req.params.trackId)
+  if (!isRecord(req.body)) throw httpError(400, 'Invalid audio track')
+  const { label, isDefault } = req.body
+  if (label !== undefined && (typeof label !== 'string' || !label.trim() || label.length > 120 || /[\p{Cc}]/u.test(label))) throw httpError(400, 'Invalid audio label')
+  if (isDefault !== undefined && typeof isDefault !== 'boolean') throw httpError(400, 'Invalid audio default flag')
+  if (label !== undefined) track.label = label.trim()
+  if (isDefault === true) chooseDefault(song.audioTracks, track.id)
+  if (isDefault === false && track.isDefault) {
+    track.isDefault = false
+    const next = song.audioTracks.find((row) => row !== track)
+    if (next) chooseDefault(song.audioTracks, next.id)
+  }
+  touchSong(song)
+  res.json({ ok: true, rev: commitLibrary(db), track, audioTracks: song.audioTracks })
+})
+
+app.delete('/api/songs/:id/audio/:trackId', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canManageAudio)
+  const track = findTrack(song, req.params.trackId)
+  song.audioTracks = song.audioTracks.filter((row) => row !== track)
+  chooseDefault(song.audioTracks)
+  touchSong(song)
+  const rev = commitLibrary(db)
+  audio.deleteTrackFile(song.id, track.id)
+  res.json({ ok: true, rev, audioTracks: song.audioTracks })
+})
+
+app.get('/api/songs/:id/audio/:trackId', async (req, res) => {
+  const song = getScopedSong(readDB(), req.params.id, req.user, (user, row) => canAccessGroup(user, row.groupId))
+  const track = findTrack(song, req.params.trackId)
+  await streamAudioFile(req, res, audio.trackPath(song.id, track.id))
+})
+
+// Share token generator & lookup
+function sharePermission(req, res, next) {
+  if (!isManager(req.user)) return forbidden(res)
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canEditSongFull)
+  req.shareContext = { db, song }
+  next()
+}
+app.post('/api/songs/:id/share', (req, res, next) => sharePermission(req, res, next), (req, res) => {
+  const db = req.shareContext?.db ?? readDB()
+  const song = req.shareContext?.song ?? db.songs.find((s) => s.id === req.params.id)
   if (!song) return res.status(404).json({ error: 'Song not found' })
   const { action = req.body?.regenerate === true ? 'regenerate' : 'create', expectedToken } = req.body ?? {}
   const current = song.shareToken ?? null
@@ -465,8 +885,9 @@ function projectSharedSong(song) {
         tokens: line.tokens.map((token) => pick(token, ['id', 'surface', 'reading', 'romaji', 'hasKanji', 'marks', 'assign', 'breakAfter'])),
       })),
     })),
-    comments: song.comments.map((comment) => pick(comment, [
-      'id', 'lineId', 'tokenIds', 'quote', 'category', 'status', 'suggestion', 'body', 'timestamp', 'author', 'createdAt', 'updatedAt',
+    ...(song.assignVersions ? { assignVersions: song.assignVersions.map((version) => pick(version, ['id', 'name', 'assignments', 'marks', 'createdAt', 'updatedAt'])), activeAssignVersionId: song.activeAssignVersionId } : {}),
+    comments: song.comments.filter((comment) => !comment.targetMemberIds?.length).map((comment) => pick(comment, [
+      'id', 'lineId', 'tokenIds', 'quote', 'category', 'status', 'suggestion', 'body', 'timestamp', 'author', 'createdAt', 'updatedAt', 'assignVersionId',
     ])),
   }
 }
@@ -653,8 +1074,82 @@ const chatContent = (data) => {
   return typeof content === 'string' ? content : ''
 }
 
+function llmAccess(req, res, next) {
+  const groupId = req.body?.groupId
+  if (!isManager(req.user)) return forbidden(res)
+  if (groupId !== undefined) {
+    if (typeof groupId !== 'string' || !groupId) throw httpError(400, 'Invalid group ID')
+    if (!canAccessGroup(req.user, groupId)) return forbidden(res)
+    if (auth.mode === 'users' && !readDB().groups.some((group) => group.id === groupId)) throw httpError(404, 'Group not found')
+  }
+  next()
+}
+
+function requestLlmConfig(req, res, input) {
+  const db = readDB()
+  const groupId = req.body?.groupId
+  const global = savedLlmSettings(db)
+  const globalConfig = llmConfig({}, global)
+  const own = groupId === undefined ? null : savedLlmSettings(db, groupId)
+  const admin = req.user.role === 'super_admin'
+  const explicit = input.endpoint?.trim()
+  const explicitKey = input.apiKey?.trim()
+  // Older clients send the loaded global settings even for a group request; an unchanged
+  // global endpoint without a temporary key is the default, not an override of the group.
+  const overriding = Boolean(explicit && !(admin && !explicitKey && own && explicit === global.endpoint))
+  let config
+  let usingGlobal = false
+  if (own?.endpoint && own.apiKey && own.apiKeyEndpoint === own.endpoint && !overriding && !explicitKey) {
+    config = { ...own, model: own.model || process.env.LLM_MODEL || 'gpt-4o-mini' }
+  } else if (own && (overriding || explicitKey)) {
+    const endpoint = explicit || own.endpoint
+    config = { endpoint, model: input.model?.trim() || own.model || 'gpt-4o-mini', apiKey: explicitKey || (endpoint === own.apiKeyEndpoint ? own.apiKey : '') }
+    if (admin && endpoint === globalConfig.endpoint && !config.apiKey && globalConfig.apiKey && !own.endpoint && !own.apiKey) {
+      config = llmConfig(input, global)
+      usingGlobal = true
+    }
+  } else if (admin) {
+    config = llmConfig(input, global)
+    usingGlobal = true
+  } else if (explicit || explicitKey) {
+    // Never lend hidden shared credentials to a caller-supplied endpoint.
+    config = { endpoint: explicit || '', model: input.model?.trim() || 'gpt-4o-mini', apiKey: explicitKey || '' }
+  } else {
+    config = globalConfig
+    usingGlobal = true
+  }
+  if (auth.mode === 'users' && !admin) {
+    const sentJson = res.json.bind(res)
+    const forbiddenText = new Set([globalConfig.apiKey, globalConfig.endpoint, config.apiKey])
+    try {
+      const url = new URL(globalConfig.endpoint)
+      forbiddenText.add(url.href)
+      forbiddenText.add(url.host)
+      forbiddenText.add(url.hostname)
+    } catch { /* no valid global endpoint */ }
+    const clean = (value) => {
+      if (typeof value === 'string') {
+        for (const secret of forbiddenText) if (secret) value = value.replaceAll(secret, '[redacted]')
+        return value
+      }
+      if (Array.isArray(value)) return value.map(clean)
+      if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [clean(key), clean(item)]))
+      return value
+    }
+    res.json = (body) => {
+      const result = clean(body)
+      if (isRecord(result) && usingGlobal) {
+        delete result.model
+        delete result.resolvedIp
+      }
+      return sentJson(result)
+    }
+  }
+  return config
+}
+
 // LLM connection test & diagnostic logs
-app.post('/api/llm-test', async (req, res) => {
+app.post('/api/llm-test', llmAccess, async (req, res) => {
   const started = Date.now()
   const { llm = {} } = req.body || {}
   if (
@@ -665,7 +1160,7 @@ app.post('/api/llm-test', async (req, res) => {
   ) {
     return res.status(400).json({ ok: false, error: '无效的测试参数' })
   }
-  const cfg = llmConfig(llm, savedLlmSettings())
+  const cfg = requestLlmConfig(req, res, llm)
   const targetLabel = safeTargetLabel(cfg.endpoint)
   const log = (entry) => recordLlmLog(entry, cfg.apiKey)
   if (!cfg.endpoint || !cfg.apiKey) {
@@ -781,7 +1276,7 @@ app.post('/api/llm-test', async (req, res) => {
 })
 
 // Fetch available model IDs from OpenAI-compatible GET /models
-app.post('/api/llm-models', async (req, res) => {
+app.post('/api/llm-models', llmAccess, async (req, res) => {
   const started = Date.now()
   const { llm = {} } = req.body || {}
   if (
@@ -792,7 +1287,7 @@ app.post('/api/llm-models', async (req, res) => {
   ) {
     return res.status(400).json({ ok: false, error: '无效的请求参数' })
   }
-  const cfg = llmConfig(llm, savedLlmSettings())
+  const cfg = requestLlmConfig(req, res, llm)
   const targetLabel = safeTargetLabel(cfg.endpoint)
   const log = (entry) => recordLlmLog(entry, cfg.apiKey)
   if (!cfg.endpoint || !cfg.apiKey) {
@@ -888,17 +1383,19 @@ app.post('/api/llm-models', async (req, res) => {
   }
 })
 
-app.get('/api/llm-logs', (_req, res) => {
+app.get('/api/llm-logs', (req, res) => {
+  if (req.user.role !== 'super_admin') return forbidden(res)
   res.json({ logs: getLlmLogs() })
 })
 
-app.delete('/api/llm-logs', (_req, res) => {
+app.delete('/api/llm-logs', (req, res) => {
+  if (req.user.role !== 'super_admin') return forbidden(res)
   clearLlmLogs()
   res.json({ ok: true })
 })
 
 // Optional OpenAI-compatible LLM review for tricky lyric readings
-app.post('/api/llm-review', async (req, res) => {
+app.post('/api/llm-review', llmAccess, async (req, res) => {
   const started = Date.now()
   let logCtx = { task: 'review', model: '', target: '', resolvedIp: '' }
   let apiKey = ''
@@ -913,7 +1410,7 @@ app.post('/api/llm-review', async (req, res) => {
       lines.some((l) => typeof l !== 'string')
     )
       return res.status(400).json({ error: 'Invalid review request' })
-    const cfg = llmConfig(llm, savedLlmSettings())
+    const cfg = requestLlmConfig(req, res, llm)
     apiKey = cfg.apiKey
     logCtx = { task: 'review', model: cfg.model, target: safeTargetLabel(cfg.endpoint), resolvedIp: '' }
     if (!cfg.endpoint || !cfg.apiKey) return res.status(400).json({ error: '请配置此端点对应的 API Key' })
@@ -997,7 +1494,7 @@ app.post('/api/llm-review', async (req, res) => {
 })
 
 // AI-assisted (or offline rule-based) lyric section splitting, line breaking & JP-CN alignment
-app.post('/api/llm-structure', async (req, res) => {
+app.post('/api/llm-structure', llmAccess, async (req, res) => {
   const started = Date.now()
   let logCtx = { task: 'structure', model: '', target: '', resolvedIp: '' }
   let apiKey = ''
@@ -1029,7 +1526,7 @@ app.post('/api/llm-structure', async (req, res) => {
       return res.json(parseStructureByRules(lyrics, translation))
     }
 
-    const cfg = llmConfig(llm, savedLlmSettings())
+    const cfg = requestLlmConfig(req, res, llm)
     apiKey = cfg.apiKey
     logCtx = { task: 'structure', model: cfg.model, target: safeTargetLabel(cfg.endpoint), resolvedIp: '' }
     if (!cfg.endpoint || !cfg.apiKey) {
@@ -1114,7 +1611,9 @@ app.post('/api/llm-structure', async (req, res) => {
   }
 })
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }))
-app.use('/api', (err, _req, res, _next) => {
+app.use('/api', (err, _req, res, next) => {
+  if (res.headersSent) return next(err)
+  if (err.publicMessage) return res.status(err.status).json({ error: err.publicMessage })
   if (err.code === 'DB_READ') return res.status(500).json({ error: err.message })
   const candidate = err.status ?? err.statusCode
   const status = Number.isInteger(candidate) && candidate >= 400 && candidate < 500 ? candidate : 500

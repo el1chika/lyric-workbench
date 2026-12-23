@@ -1,4 +1,16 @@
-import type { CustomDictEntry, LLMSettings, Song, WorkbenchDB, ReviewComment } from '../types'
+import type {
+  AudioTrack,
+  AuthUser,
+  CustomDictEntry,
+  GroupPreset,
+  LLMSettings,
+  MemberBinding,
+  ReviewComment,
+  Song,
+  UserRole,
+  VocalMark,
+  WorkbenchDB,
+} from '../types'
 import type { StructureProposal } from './structure'
 
 const FALLBACK_KEY = 'lyric_workbench_local_db_v1'
@@ -8,16 +20,31 @@ const pendingKey = FALLBACK_KEY + '_pending'
 let adminToken = ''
 export class LibraryError extends Error {}
 export class AdminRequired extends Error {}
+export class ConflictError extends Error {}
+
 export function setAdminToken(value: string) {
   adminToken = value
 }
+
 async function adminFetch(path: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers)
   if (adminToken) headers.set('Authorization', 'Bearer ' + adminToken)
-  const res = await fetch(path, { ...init, headers, redirect: 'error' })
-  if (res.status === 401) throw new AdminRequired('请输入管理员令牌')
+  const res = await fetch(path, { ...init, headers, credentials: 'same-origin', redirect: 'error' })
+  if (res.status === 401) {
+    const detail = await res.json().catch(() => null)
+    throw new AdminRequired(detail?.error || '请输入管理员令牌')
+  }
   return res
 }
+
+export function clearCachedDB() {
+  try { sessionStorage.removeItem(pendingKey) } catch {}
+  try {
+    localStorage.removeItem(FALLBACK_KEY)
+    localStorage.removeItem(pendingKey)
+  } catch {}
+}
+
 export function cacheDB(db: WorkbenchDB, pending?: string[]) {
   try {
     const safe = { ...db, settings: { ...db.settings, llm: { ...db.settings.llm, apiKey: '' } } }
@@ -34,6 +61,7 @@ export function cacheDB(db: WorkbenchDB, pending?: string[]) {
     return false
   }
 }
+
 function cachedLibrary(): { db: WorkbenchDB; pending?: string[] } | undefined {
   try {
     const draft = JSON.parse(sessionStorage.getItem(pendingKey) || 'null')
@@ -53,6 +81,109 @@ function cachedLibrary(): { db: WorkbenchDB; pending?: string[] } | undefined {
     return
   }
 }
+
+export async function fetchAuthMe(): Promise<{ authMode: 'local' | 'users'; user: AuthUser | null }> {
+  const res = await adminFetch('/api/auth/me', { cache: 'no-store', signal: AbortSignal.timeout(10000) })
+  if (!res.ok) {
+    const detail = await res.json().catch(() => null)
+    throw new LibraryError(detail?.error || '检查登录状态失败，HTTP ' + res.status)
+  }
+  const data = await res.json()
+  return {
+    authMode: data?.authMode === 'users' ? 'users' : 'local',
+    user: data?.user ?? null,
+  }
+}
+
+export async function loginUser(username: string, password: string): Promise<{ user: AuthUser }> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '登录失败，请检查用户名和密码')
+  return { user: data.user as AuthUser }
+}
+
+export async function logoutUser(): Promise<void> {
+  await fetch('/api/auth/logout', {
+    method: 'POST',
+    credentials: 'same-origin',
+    signal: AbortSignal.timeout(10000),
+  }).catch(() => undefined)
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+  const res = await adminFetch('/api/auth/password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentPassword, newPassword }),
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '修改密码失败')
+}
+
+export async function fetchUsers(): Promise<AuthUser[]> {
+  const res = await adminFetch('/api/users', { cache: 'no-store', signal: AbortSignal.timeout(15000) })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '读取用户列表失败')
+  return Array.isArray(data) ? data : Array.isArray(data.users) ? data.users : []
+}
+
+export async function createUser(payload: {
+  username: string
+  displayName: string
+  password: string
+  role: UserRole
+  groupIds: string[]
+  memberBindings?: MemberBinding[]
+}): Promise<AuthUser> {
+  const res = await adminFetch('/api/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '创建用户失败')
+  return (data.user || data) as AuthUser
+}
+
+export async function updateUser(
+  id: string,
+  payload: {
+    displayName?: string
+    role?: UserRole
+    groupIds?: string[]
+    memberBindings?: MemberBinding[]
+    disabled?: boolean
+    password?: string
+  }
+): Promise<AuthUser> {
+  const res = await adminFetch(`/api/users/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '更新用户失败')
+  return (data.user || data) as AuthUser
+}
+
+export async function deleteUser(id: string): Promise<void> {
+  const res = await adminFetch(`/api/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '删除用户失败')
+}
+
 export async function serverLibrary(): Promise<WorkbenchDB> {
   const res = await adminFetch('/api/db', { cache: 'no-store', signal: AbortSignal.timeout(30000) })
   if (!res.ok) {
@@ -61,6 +192,7 @@ export async function serverLibrary(): Promise<WorkbenchDB> {
   }
   return res.json()
 }
+
 export async function serverRevision(): Promise<number> {
   const res = await adminFetch('/api/db/rev', { cache: 'no-store', signal: AbortSignal.timeout(10000) })
   if (!res.ok) throw new LibraryError('无法检查服务器版本')
@@ -116,6 +248,251 @@ export async function persistDB(
     return null
   }
 }
+
+export async function saveSongScoped(
+  song: Song,
+  knownComments: string[] = []
+): Promise<{ rev: number; song?: Song; added?: Incoming[] }> {
+  const res = await adminFetch(`/api/songs/${encodeURIComponent(song.id)}`, {
+    method: 'PUT',
+    signal: AbortSignal.timeout(30000),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...song, knownComments }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (res.status === 409) throw new ConflictError(data.error || '歌曲已被他人修改，请刷新后重试')
+  if (!res.ok) throw new Error(data.error || '保存歌曲失败')
+  return data
+}
+
+export async function deleteSongScoped(songId: string): Promise<{ rev: number; ok: boolean }> {
+  const res = await adminFetch(`/api/songs/${encodeURIComponent(songId)}`, {
+    method: 'DELETE',
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '删除歌曲失败')
+  return data
+}
+
+export async function createGroupApi(group: GroupPreset): Promise<{ group: GroupPreset; rev: number }> {
+  const res = await adminFetch('/api/groups', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(group),
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '创建团体失败')
+  return data
+}
+
+export async function updateGroupApi(
+  group: GroupPreset,
+  syncSongs = false
+): Promise<{ group: GroupPreset; songs?: Song[]; rev: number }> {
+  const res = await adminFetch(`/api/groups/${encodeURIComponent(group.id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ group, syncSongs }),
+    signal: AbortSignal.timeout(20000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '更新团体失败')
+  return data
+}
+
+export async function deleteGroupApi(groupId: string): Promise<{ ok: boolean; rev: number }> {
+  const res = await adminFetch(`/api/groups/${encodeURIComponent(groupId)}`, {
+    method: 'DELETE',
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '删除团体失败')
+  return data
+}
+
+export async function saveCustomDictApi(
+  customDict: CustomDictEntry[]
+): Promise<{ customDict: CustomDictEntry[]; rev: number }> {
+  const res = await adminFetch('/api/custom-dict', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ customDict }),
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '保存词库失败')
+  return data
+}
+
+export async function saveLibraryOrderApi(payload: {
+  groupIds?: string[]
+  songOrderByGroup?: Record<string, string[]>
+}): Promise<{ ok: boolean; rev: number }> {
+  const res = await adminFetch('/api/library/order', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(15000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '保存排序失败')
+  return data
+}
+
+export async function createCommentApi(
+  songId: string,
+  comment: ReviewComment
+): Promise<{ comment: ReviewComment; rev: number }> {
+  const res = await adminFetch(`/api/songs/${encodeURIComponent(songId)}/comments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(comment),
+    signal: AbortSignal.timeout(20000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '提交批注失败')
+  return data
+}
+
+export async function updateCommentApi(
+  songId: string,
+  commentId: string,
+  patch: Partial<ReviewComment>
+): Promise<{ comment: ReviewComment; rev: number }> {
+  const res = await adminFetch(
+    `/api/songs/${encodeURIComponent(songId)}/comments/${encodeURIComponent(commentId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+      signal: AbortSignal.timeout(20000),
+    }
+  )
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '更新批注失败')
+  return data
+}
+
+export async function deleteCommentApi(
+  songId: string,
+  commentId: string
+): Promise<{ ok: boolean; rev: number }> {
+  const res = await adminFetch(
+    `/api/songs/${encodeURIComponent(songId)}/comments/${encodeURIComponent(commentId)}`,
+    {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(15000),
+    }
+  )
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '删除批注失败')
+  return data
+}
+
+export async function saveReviewerEditsApi(
+  songId: string,
+  payload: {
+    tokenEdits?: Array<{
+      lineId: string
+      tokenId: string
+      reading?: string
+      romaji?: string
+      marks?: VocalMark[]
+    }>
+    lineTimestamps?: Array<{ lineId: string; timestamp: number | null }>
+  }
+): Promise<{ song: Song; rev: number }> {
+  const res = await adminFetch(`/api/songs/${encodeURIComponent(songId)}/reviewer-edits`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(20000),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '保存审阅修正失败')
+  return data
+}
+
+export function songAudioUrl(songId: string, trackId: string): string {
+  return `/api/songs/${encodeURIComponent(songId)}/audio/${encodeURIComponent(trackId)}`
+}
+
+export function uploadSongAudioApi(
+  songId: string,
+  file: File,
+  opts: { label?: string; isDefault?: boolean; onProgress?: (pct: number) => void } = {}
+): Promise<{ track: AudioTrack; audioTracks: AudioTrack[]; rev: number }> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `/api/songs/${encodeURIComponent(songId)}/audio`)
+    xhr.withCredentials = true
+    xhr.timeout = 180000
+    if (adminToken) xhr.setRequestHeader('Authorization', 'Bearer ' + adminToken)
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
+    xhr.setRequestHeader('X-Audio-Filename', encodeURIComponent(file.name))
+    if (opts.label?.trim()) xhr.setRequestHeader('X-Audio-Label', encodeURIComponent(opts.label.trim()))
+    if (opts.isDefault) xhr.setRequestHeader('X-Audio-Default', '1')
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && opts.onProgress) {
+        opts.onProgress(Math.round((ev.loaded / ev.total) * 100))
+      }
+    }
+    xhr.onload = () => {
+      let data: Record<string, unknown> = {}
+      try { data = JSON.parse(xhr.responseText || '{}') } catch {}
+      if (xhr.status === 401) {
+        reject(new AdminRequired(String(data.error || '请先登录')))
+        return
+      }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        reject(new Error(String(data.error || `上传失败（HTTP ${xhr.status}）`)))
+        return
+      }
+      resolve(data as { track: AudioTrack; audioTracks: AudioTrack[]; rev: number })
+    }
+    xhr.onerror = () => reject(new Error('网络错误，音频上传失败'))
+    xhr.ontimeout = () => reject(new Error('上传或转码超时，请重试'))
+    xhr.send(file)
+  })
+}
+
+export async function updateSongAudioApi(
+  songId: string,
+  trackId: string,
+  patch: { label?: string; isDefault?: boolean }
+): Promise<{ track: AudioTrack; audioTracks: AudioTrack[]; rev: number }> {
+  const res = await adminFetch(
+    `/api/songs/${encodeURIComponent(songId)}/audio/${encodeURIComponent(trackId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+      signal: AbortSignal.timeout(15000),
+    }
+  )
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '更新音轨失败')
+  return data
+}
+
+export async function deleteSongAudioApi(
+  songId: string,
+  trackId: string
+): Promise<{ ok: boolean; audioTracks: AudioTrack[]; rev: number }> {
+  const res = await adminFetch(
+    `/api/songs/${encodeURIComponent(songId)}/audio/${encodeURIComponent(trackId)}`,
+    {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(15000),
+    }
+  )
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(data.error || '删除音轨失败')
+  return data
+}
+
 export async function tokenizeLines(
   lines: string[],
   customDict: CustomDictEntry[]
@@ -165,11 +542,15 @@ export interface LlmSuggestion {
   reason?: string
 }
 
-export async function requestLlmReview(lines: string[], llm: LLMSettings): Promise<LlmSuggestion[]> {
+export async function requestLlmReview(
+  lines: string[],
+  llm: LLMSettings,
+  groupId?: string
+): Promise<LlmSuggestion[]> {
   const res = await adminFetch('/api/llm-review', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ lines, llm }),
+    body: JSON.stringify({ lines, llm, ...(groupId ? { groupId } : {}) }),
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
@@ -221,12 +602,16 @@ export interface LlmKeyStatus {
   cipher?: string
 }
 
-export async function saveLlmKey(endpoint: string, apiKey: string): Promise<LlmKeyStatus> {
+export async function saveLlmKey(
+  endpoint: string,
+  apiKey: string,
+  groupId?: string
+): Promise<LlmKeyStatus> {
   const res = await adminFetch('/api/llm-key', {
     method: 'PUT',
     signal: AbortSignal.timeout(15000),
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ endpoint, apiKey }),
+    body: JSON.stringify({ endpoint, apiKey, ...(groupId ? { groupId } : {}) }),
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(data.error || '保存 API Key 失败')
@@ -238,10 +623,14 @@ export async function saveLlmKey(endpoint: string, apiKey: string): Promise<LlmK
   }
 }
 
-export async function deleteLlmKey(): Promise<LlmKeyStatus> {
-  const res = await adminFetch('/api/llm-key', {
+export async function deleteLlmKey(groupId?: string): Promise<LlmKeyStatus> {
+  const query = groupId ? `?groupId=${encodeURIComponent(groupId)}` : ''
+  const res = await adminFetch('/api/llm-key' + query, {
     method: 'DELETE',
     signal: AbortSignal.timeout(15000),
+    ...(groupId
+      ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ groupId }) }
+      : {}),
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(data.error || '清除 API Key 失败')
@@ -252,21 +641,21 @@ export async function deleteLlmKey(): Promise<LlmKeyStatus> {
   }
 }
 
-export async function fetchLlmModels(llm: LLMSettings): Promise<LlmModelsResult> {
+export async function fetchLlmModels(llm: LLMSettings, groupId?: string): Promise<LlmModelsResult> {
   const res = await adminFetch('/api/llm-models', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ llm }),
+    body: JSON.stringify({ llm, ...(groupId ? { groupId } : {}) }),
   })
   const data = await res.json().catch(() => ({}))
   return { ok: res.ok && !!data.ok, ...data }
 }
 
-export async function testLlmConnection(llm: LLMSettings): Promise<LlmTestResult> {
+export async function testLlmConnection(llm: LLMSettings, groupId?: string): Promise<LlmTestResult> {
   const res = await adminFetch('/api/llm-test', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ llm }),
+    body: JSON.stringify({ llm, ...(groupId ? { groupId } : {}) }),
   })
   const data = await res.json().catch(() => ({}))
   return { ok: res.ok && !!data.ok, ...data }
@@ -288,6 +677,7 @@ export async function requestLlmStructure(payload: {
   translation?: string
   mode?: 'auto' | 'llm' | 'rules'
   llm?: LLMSettings
+  groupId?: string
 }): Promise<StructureProposal> {
   const res = await adminFetch('/api/llm-structure', {
     method: 'POST',
@@ -333,7 +723,10 @@ export async function createShareLink(songId: string): Promise<string> {
 
 export class ShareExpired extends Error {}
 export async function fetchSharedSong(token: string): Promise<Song> {
-  const res = await fetch(`/api/share/${encodeURIComponent(token)}`, { signal: AbortSignal.timeout(15000) })
+  const res = await fetch(`/api/share/${encodeURIComponent(token)}`, {
+    credentials: 'same-origin',
+    signal: AbortSignal.timeout(15000),
+  })
   if (res.status === 404) throw new ShareExpired('分享链接无效或已失效')
   if (!res.ok) throw new Error('读取分享歌曲失败，HTTP ' + res.status)
   const data = await res.json()
@@ -343,6 +736,7 @@ export async function fetchSharedSong(token: string): Promise<Song> {
 export async function submitSharedComment(token: string, payload: Record<string, unknown>) {
   const res = await fetch(`/api/share/${encodeURIComponent(token)}/comments`, {
     method: 'POST',
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(20000),

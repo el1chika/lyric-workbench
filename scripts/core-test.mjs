@@ -7,6 +7,8 @@ let vite
 let songMod
 let structMod
 let apiMod
+let versionMod
+let exportMod
 
 before(async () => {
   vite = await viteServer({
@@ -17,6 +19,8 @@ before(async () => {
   songMod = await vite.ssrLoadModule('/src/lib/song.ts')
   structMod = await vite.ssrLoadModule('/src/lib/structure.ts')
   apiMod = await vite.ssrLoadModule('/src/lib/api.ts')
+  versionMod = await vite.ssrLoadModule('/src/lib/assignVersions.ts')
+  exportMod = await vite.ssrLoadModule('/src/lib/export.ts')
 })
 
 after(async () => {
@@ -470,4 +474,203 @@ test('api.ts: 跨标签页草稿隔离、API Key 脱敏、ShareExpired 仅在 40
     globalThis.sessionStorage = origSession
     globalThis.fetch = origFetch
   }
+})
+
+test('assignVersions: 创建/复制/空白/切换/重命名/删除与只读视图叠加互不污染', () => {
+  const {
+    ensureAssignVersions,
+    createAssignVersion,
+    resolveSongView,
+    setActiveAssignVersion,
+    renameAssignVersion,
+    deleteAssignVersion,
+  } = versionMod
+  let seq = 0
+  const uid = () => 'v-' + ++seq
+  const song = makeSong([
+    {
+      id: 'sec-1', code: '1A', label: 'Verse 1', kind: 'verse', column: 1,
+      lines: [
+        {
+          id: 'l1', code: 'L01',
+          tokens: [
+            { id: 't1', surface: '青春', assign: ['A'], marks: ['breath'] },
+            { id: 't2', surface: 'だ', assign: ['B'] },
+          ],
+        },
+      ],
+    },
+  ])
+  const versions = ensureAssignVersions(song, uid)
+  assert.equal(versions.length, 1)
+  const v1 = versions[0]
+  assert.equal(song.activeAssignVersionId, v1.id)
+  assert.deepEqual(v1.assignments, { t1: ['A'], t2: ['B'] })
+  assert.deepEqual(v1.marks, { t1: ['breath'] })
+
+  // Clone current version and customize it as active
+  const v2 = createAssignVersion(song, '4人代役版', 'clone', uid)
+  assert.equal(v2.assignments.t1[0], 'A')
+  assert.ok(setActiveAssignVersion(song, v2.id, true))
+  song.sections[0].lines[0].tokens[0].assign = ['C']
+  song.sections[0].lines[0].tokens[0].marks = ['sustain']
+
+  // Blank version starts empty
+  const v3 = createAssignVersion(song, '空白版', 'blank', uid)
+  assert.deepEqual(v3.assignments, {})
+  assert.deepEqual(v3.marks, {})
+
+  // Preview v1 via resolveSongView without mutating live tokens (currently v2)
+  const preview = resolveSongView(song, v1.id)
+  assert.deepEqual(preview.sections[0].lines[0].tokens[0].assign, ['A'])
+  assert.deepEqual(preview.sections[0].lines[0].tokens[0].marks, ['breath'])
+  assert.deepEqual(song.sections[0].lines[0].tokens[0].assign, ['C'])
+
+  // Switching back saves v2 changes and restores v1
+  assert.ok(setActiveAssignVersion(song, v1.id, true))
+  assert.deepEqual(song.sections[0].lines[0].tokens[0].assign, ['A'])
+  assert.deepEqual(v2.assignments.t1, ['C'])
+  assert.deepEqual(v2.marks.t1, ['sustain'])
+
+  // Rename and delete (cannot delete last remaining version; scrub stale comment.assignVersionId)
+  song.comments.push({
+    id: 'c-ver',
+    lineId: 'l1',
+    category: 'vocal',
+    status: 'open',
+    assignVersionId: v1.id,
+    body: '版本批注',
+    createdAt: '2025-01-01T00:00:00Z',
+  })
+  assert.ok(renameAssignVersion(song, v2.id, '代役新名'))
+  assert.equal(v2.name, '代役新名')
+  assert.ok(deleteAssignVersion(song, v1.id))
+  assert.equal('assignVersionId' in song.comments[0], false)
+  assert.equal(song.activeAssignVersionId, v2.id)
+  assert.deepEqual(song.sections[0].lines[0].tokens[0].assign, ['C'])
+  assert.ok(deleteAssignVersion(song, v3.id))
+  assert.equal(deleteAssignVersion(song, v2.id), false)
+})
+
+test('assignVersions: 拆分、合并、重分词与结构重组跨版本同步不丢失未激活版本歌割和记号', () => {
+  const { ensureAssignVersions, createAssignVersion, setActiveAssignVersion } = versionMod
+  const { splitTokenWithRemap, mergeTokensWithRemap, retokenize } = songMod
+  const { applyStructureToSong } = structMod
+  let seq = 0
+  const uid = () => 'id-' + ++seq
+
+  const song = makeSong([
+    {
+      id: 's1', code: '1A', label: 'Verse 1', kind: 'verse', column: 1,
+      lines: [
+        {
+          id: 'l1', code: 'L01',
+          tokens: [
+            { id: 't1', surface: '青春', assign: ['A'], marks: ['emphasis'] },
+            { id: 't2', surface: 'だ', assign: ['B'], marks: ['breath'] },
+          ],
+        },
+      ],
+    },
+  ])
+  const [v1] = ensureAssignVersions(song, uid)
+  const v2 = createAssignVersion(song, '第二版', 'clone', uid)
+  setActiveAssignVersion(song, v2.id, true)
+  song.sections[0].lines[0].tokens[0].assign = ['C']
+  song.sections[0].lines[0].tokens[0].marks = ['whisper']
+
+  // Split t1 while v2 is active -> v1 must remap t1 to both chars and keep mark on last char
+  const line = song.sections[0].lines[0]
+  const parts = splitTokenWithRemap(song, line, 0)
+  assert.equal(parts.length, 2)
+  assert.deepEqual(v1.assignments[parts[0].id], ['A'])
+  assert.deepEqual(v1.assignments[parts[1].id], ['A'])
+  assert.equal(v1.marks[parts[0].id], undefined)
+  assert.deepEqual(v1.marks[parts[1].id], ['emphasis'])
+  assert.deepEqual(v2.assignments[parts[0].id], ['C'])
+  assert.deepEqual(v2.marks[parts[1].id], ['whisper'])
+
+  // Merge first two chars back -> v1 keeps assign A and emphasis mark
+  const merged = mergeTokensWithRemap(song, line, 0)
+  assert.ok(merged)
+  assert.deepEqual(v1.assignments[merged.id], ['A'])
+  assert.deepEqual(v1.marks[merged.id], ['emphasis'])
+  assert.deepEqual(v2.assignments[merged.id], ['C'])
+  assert.deepEqual(v2.marks[merged.id], ['whisper'])
+
+  // Retokenize with prepended character -> v1 preserves assign & marks on shifted tokens
+  retokenize(line, [{ surface: '今青春だ' }], true, song)
+  const seishunTok = line.tokens.find((t) => t.surface === '青春')
+  const daTok = line.tokens.find((t) => t.surface === 'だ')
+  assert.ok(seishunTok && daTok)
+  assert.deepEqual(v1.assignments[seishunTok.id], ['A'])
+  assert.deepEqual(v1.marks[seishunTok.id], ['emphasis'])
+  assert.deepEqual(v1.assignments[daTok.id], ['B'])
+  assert.deepEqual(v1.marks[daTok.id], ['breath'])
+
+  // applyStructureToSong splits line into two -> v1 assignments follow sliced tokens and drop removed tokens
+  applyStructureToSong(
+    song,
+    [{ code: '1A', label: 'Verse 1', kind: 'verse', column: 1, lines: [{ jp: '今青春', cn: '' }, { jp: 'だ', cn: '' }] }],
+    new Map()
+  )
+  const [out1, out2] = song.sections[0].lines
+  const outSeishun = out1.tokens.find((t) => t.surface === '青春')
+  assert.ok(outSeishun)
+  assert.deepEqual(v1.assignments[outSeishun.id], ['A'])
+  assert.deepEqual(v1.marks[outSeishun.id], ['emphasis'])
+  assert.deepEqual(v1.assignments[out2.tokens[0].id], ['B'])
+  assert.deepEqual(v2.assignments[outSeishun.id], ['C'])
+})
+
+test('pruneRemovedMemberFromVersions 删除成员时清理全版本歌割并删除失去最后接收人的私密意见', () => {
+  const { ensureAssignVersions, createAssignVersion } = versionMod
+  const { usePreset } = songMod
+  const song = makeSong(
+    [{ id: 's1', code: '1A', label: '1A', kind: 'verse', column: 1, lines: [{ id: 'l1', code: 'L01', tokens: [{ id: 't1', surface: '光', assign: ['A', 'B'] }] }] }],
+    [
+      { id: 'c-public', lineId: 'GLOBAL', category: 'vocal', status: 'open', body: '公开意见', createdAt: '2025-01-01T00:00:00Z' },
+      { id: 'c-shared', lineId: 'l1', category: 'vocal', status: 'open', targetMemberIds: ['A', 'B'], body: '给AB', createdAt: '2025-01-01T00:00:00Z' },
+      { id: 'c-only-a', lineId: 'l1', category: 'vocal', status: 'open', targetMemberIds: ['A'], body: '只给A', createdAt: '2025-01-01T00:00:00Z' },
+    ]
+  )
+  const [v1] = ensureAssignVersions(song)
+  const v2 = createAssignVersion(song, 'B版本', 'clone')
+  v2.assignments.t1 = ['A']
+
+  // Remove member A
+  usePreset(song, [
+    { id: 'B', name: 'Member B', color: '#bfdcf8' },
+    { id: 'C', name: 'Member C', color: '#b8e6c6' },
+  ])
+  assert.deepEqual(song.sections[0].lines[0].tokens[0].assign, ['B'])
+  assert.deepEqual(v1.assignments.t1, ['B'])
+  assert.equal(v2.assignments.t1, undefined)
+  assert.deepEqual(
+    song.comments.map((c) => [c.id, c.targetMemberIds]),
+    [
+      ['c-public', undefined],
+      ['c-shared', ['B']],
+    ]
+  )
+})
+
+test('sortSongs 与 buildReviewMarkdown 支持三种排序及定向成员标签展示', () => {
+  const { sortSongs } = songMod
+  const { buildReviewMarkdown } = exportMod
+  const list = [
+    { ...makeSong([]), id: 's1', title: 'Banana', order: 2, updatedAt: '2025-01-02T00:00:00Z' },
+    { ...makeSong([]), id: 's2', title: 'Alpha', order: 0, updatedAt: '2025-01-01T00:00:00Z' },
+    { ...makeSong([]), id: 's3', title: 'Cherry', order: 1, updatedAt: '2025-01-05T00:00:00Z' },
+  ]
+  assert.deepEqual(sortSongs(list, 'custom').map((s) => s.id), ['s2', 's3', 's1'])
+  assert.deepEqual(sortSongs(list, 'updated').map((s) => s.id), ['s3', 's1', 's2'])
+  assert.deepEqual(sortSongs(list, 'title').map((s) => s.id), ['s2', 's1', 's3'])
+
+  const song = makeSong(
+    [{ id: 'sec1', code: '1A', label: '1A', kind: 'verse', column: 1, lines: [{ id: 'l1', code: 'L01', tokens: [{ id: 't1', surface: '空' }] }] }],
+    [{ id: 'c1', lineId: 'l1', category: 'vocal', status: 'open', targetMemberIds: ['A', 'B'], body: '注意气息', createdAt: '2025-01-01T00:00:00Z' }]
+  )
+  const md = buildReviewMarkdown(song)
+  assert.match(md, /针对成员：Member A、Member B/)
 })

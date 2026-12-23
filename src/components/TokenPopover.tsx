@@ -5,7 +5,8 @@ import type { LyricLine, Token, VocalMark } from '../types'
 import { VOCAL_MARK_LABELS } from '../lib/export'
 import { containsKanji, tokenRomaji } from '../lib/kana'
 import { sameAssign } from '../lib/assign'
-import { findLine, linesOf, remember, mergeTokens, splitToken } from '../lib/song'
+import { findLine, linesOf, remember, mergeTokensWithRemap, splitTokenWithRemap } from '../lib/song'
+import { syncActiveVersionFromTokens } from '../lib/assignVersions'
 
 function hasDifferentSingers(left: Token, right: Token): boolean {
   if (!left.assign?.length || !right.assign?.length) return false
@@ -21,15 +22,31 @@ export default function TokenPopover({
   token: Token
   close: () => void
 }) {
-  const { change, notify } = useStudio()
+  const { song, change, notify, isReviewer, patchReviewerEditsAction } = useStudio()
   const tokenId = token.id
   const liveIndex = line.tokens.findIndex((item) => item.id === tokenId)
   const [t, set] = useState<Token>(token)
   const [br, soft] = useState(() => liveIndex >= 0 && !!line.lineBreakAfter?.includes(liveIndex))
   const [all, apply] = useState(false)
   const marks = t.marks || []
-  function save(action: 'prev' | 'next' | 'split' | 'store' | 'edit') {
+  async function save(action: 'prev' | 'next' | 'split' | 'store' | 'edit') {
     if (!t.surface) return
+    if (isReviewer) {
+      await patchReviewerEditsAction(song.id, {
+        tokenEdits: [
+          {
+            lineId: line.id,
+            tokenId,
+            reading: t.reading?.trim() || '',
+            romaji: t.romaji?.trim() || '',
+            marks: t.marks || [],
+          },
+        ],
+      })
+      close()
+      notify('已保存审阅修正')
+      return
+    }
     if (action === 'store' && !t.reading?.trim()) return notify('请先填写读音')
     const currentIdx = line.tokens.findIndex((item) => item.id === tokenId)
     if (currentIdx < 0) {
@@ -85,30 +102,37 @@ export default function TokenPopover({
       }
       if (action === 'prev' || action === 'next') {
         const first = action === 'prev' ? idx - 1 : idx
-        const a = l.tokens[first],
-          b = l.tokens[first + 1]
-        if (!a || !b) {
+        if (mergeTokensWithRemap(s, l, first)) {
+          breaks.delete(first)
+          l.lineBreakAfter = [...breaks].map((i) => (i > first ? i - 1 : i))
+        } else {
           l.lineBreakAfter = [...breaks]
-          return
         }
-        l.tokens.splice(first, 2, mergeTokens(a, b))
-        breaks.delete(first)
-        l.lineBreakAfter = [...breaks].map((i) => (i > first ? i - 1 : i))
       } else if (action === 'split') {
-        const parts = splitToken(l.tokens[idx])
-        l.tokens.splice(idx, 1, ...parts)
-        l.lineBreakAfter = [...breaks].map((i) => (i >= idx ? i + parts.length - 1 : i))
-      } else l.lineBreakAfter = [...breaks]
+        const parts = splitTokenWithRemap(s, l, idx)
+        if (parts.length) {
+          l.lineBreakAfter = [...breaks].map((i) => (i >= idx ? i + parts.length - 1 : i))
+        }
+      } else {
+        l.lineBreakAfter = [...breaks]
+        syncActiveVersionFromTokens(s)
+      }
     })
     close()
     if (missing) return notify('当前词元已因重新注音更新，请重新点选')
     if (action === 'store') notify('已存入常用词库')
   }
   return (
-    <Modal title={line.code + ' · 编辑词语'} close={close}>
+    <Modal title={line.code + (isReviewer ? ' · 审阅修正词语' : ' · 编辑词语')} close={close}>
       <div className="fields">
         <Field label="原文">
-          <input lang="ja" value={t.surface} onChange={(e) => set({ ...t, surface: e.target.value })} />
+          <input
+            lang="ja"
+            value={t.surface}
+            readOnly={isReviewer}
+            disabled={isReviewer}
+            onChange={(e) => set({ ...t, surface: e.target.value })}
+          />
         </Field>
         <Field label="读音（含送假名）">
           <input
@@ -138,40 +162,44 @@ export default function TokenPopover({
           </button>
         ))}
       </div>
-      <CheckBox label="在此词后软换行" on={br} change={soft} />
-      <div className="flex wrap">
-        <button className="border" disabled={liveIndex <= 0 || !t.surface} onClick={() => save('prev')}>
-          <ArrowLeft />
-          合并前词
-        </button>
-        <button
-          className="border"
-          disabled={liveIndex < 0 || Array.from(t.surface).length < 2}
-          onClick={() => save('split')}
-        >
-          <Scissors />
-          拆成单字
-        </button>
-        <button
-          className="border"
-          disabled={liveIndex < 0 || liveIndex >= line.tokens.length - 1 || !t.surface}
-          onClick={() => save('next')}
-        >
-          合并后词
-          <ArrowRight />
-        </button>
-      </div>
-      <div className="flex wrap">
-        <button
-          disabled={liveIndex < 0 || !t.surface || !t.reading?.trim()}
-          className="tint"
-          onClick={() => save('store')}
-        >
-          <BookPlus />
-          存入常用词库
-        </button>
-        <CheckBox label="同时应用到本曲同词" on={all} change={apply} />
-      </div>
+      {!isReviewer && (
+        <>
+          <CheckBox label="在此词后软换行" on={br} change={soft} />
+          <div className="flex wrap">
+            <button className="border" disabled={liveIndex <= 0 || !t.surface} onClick={() => void save('prev')}>
+              <ArrowLeft />
+              合并前词
+            </button>
+            <button
+              className="border"
+              disabled={liveIndex < 0 || Array.from(t.surface).length < 2}
+              onClick={() => void save('split')}
+            >
+              <Scissors />
+              拆成单字
+            </button>
+            <button
+              className="border"
+              disabled={liveIndex < 0 || liveIndex >= line.tokens.length - 1 || !t.surface}
+              onClick={() => void save('next')}
+            >
+              合并后词
+              <ArrowRight />
+            </button>
+          </div>
+          <div className="flex wrap">
+            <button
+              disabled={liveIndex < 0 || !t.surface || !t.reading?.trim()}
+              className="tint"
+              onClick={() => void save('store')}
+            >
+              <BookPlus />
+              存入常用词库
+            </button>
+            <CheckBox label="同时应用到本曲同词" on={all} change={apply} />
+          </div>
+        </>
+      )}
       <Actions save={() => save('edit')} close={close} disabled={liveIndex < 0 || !t.surface} />
     </Modal>
   )

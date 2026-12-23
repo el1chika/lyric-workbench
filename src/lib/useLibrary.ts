@@ -1,19 +1,45 @@
-import { useEffect, useRef, useState } from 'react'
-import type { CustomDictEntry, ReviewComment, Song, WorkbenchDB } from '../types'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type {
+  AudioTrack,
+  AuthUser,
+  CustomDictEntry,
+  GroupPreset,
+  ReviewComment,
+  Song,
+  VocalMark,
+  WorkbenchDB,
+} from '../types'
 import {
   AdminRequired,
+  ConflictError,
   ShareExpired,
+  cacheDB,
+  clearCachedDB,
+  createCommentApi,
+  deleteCommentApi,
+  deleteSongScoped,
+  fetchAuthMe,
+  fetchDB,
+  fetchSharedSong,
+  loginUser,
+  logoutUser,
+  persistDB,
+  saveCustomDictApi,
+  saveLibraryOrderApi,
+  saveReviewerEditsApi,
+  saveSongScoped,
   serverLibrary,
   serverRevision,
   setAdminToken,
-  cacheDB,
-  fetchDB,
-  fetchSharedSong,
-  persistDB,
+  updateCommentApi,
+  updateGroupApi,
+  createGroupApi,
+  deleteGroupApi,
   type Incoming,
 } from './api'
 import { now, uid } from './song'
 import { prepareSongImport } from './backup'
+import { resolveSongView } from './assignVersions'
 
 type DictChange = { surface: string; before?: CustomDictEntry; after?: CustomDictEntry }
 type HistoryEntry = { song: Song; dict: DictChange[] }
@@ -25,7 +51,7 @@ function comparable(db: WorkbenchDB) {
   const { songs, groups, customDict, settings } = db
   const { hasApiKey: _, hasStoredKey: __, storedEndpointMatches: ___, clearApiKey: ____, ...llm } = settings.llm
   return JSON.stringify({
-    songs: songs.map(({ shareToken: _, ...song }) => song),
+    songs: songs.map(({ shareToken: _, audioTracks: __, ...song }) => song),
     groups, customDict, settings: { ...settings, llm: { ...llm, endpoint: llm.endpoint.trim() } },
   }, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
@@ -47,11 +73,17 @@ export function useLibrary() {
     [ready, setReady] = useState(false),
     [error, setError] = useState('')
   const state = useRef(blank)
+  const [authMode, setAuthMode] = useState<'local' | 'users'>('local')
+  const authModeRef = useRef<'local' | 'users'>('local')
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
+  const userRef = useRef<AuthUser | null>(null)
   const [shareExpired, setShareExpired] = useState(false)
   const shareSeq = useRef(0)
   const uncertain = useRef<WorkbenchDB | null>(null)
   const known = useRef(new Set<string>())
   const pending = useRef(false)
+  const dirtySongIds = useRef(new Set<string>())
+  const dirtyDict = useRef(false)
   const saving = useRef<Promise<boolean> | null>(null)
   const timer = useRef<number>(undefined)
   const [status, renderStatus] = useState('已保存')
@@ -60,10 +92,20 @@ export function useLibrary() {
   const [conflict, setConflict] = useState<WorkbenchDB>()
   const blocked = useRef(false)
   const [, historyChanged] = useState(0)
+  const [viewAssignVersionId, setViewAssignVersionId] = useState<string | undefined>(undefined)
+
+  function updateAuth(mode: 'local' | 'users', user: AuthUser | null) {
+    authModeRef.current = mode
+    userRef.current = user
+    setAuthMode(mode)
+    setCurrentUser(user)
+  }
+
   function setStatus(value: string) {
     statusRef.current = value
     renderStatus(value)
   }
+
   function pause(local: WorkbenchDB) {
     blocked.current = true
     pending.current = false
@@ -72,6 +114,7 @@ export function useLibrary() {
     setStatus('版本冲突')
     setConflict(local)
   }
+
   const [recovering, setRecovering] = useState(false)
   async function keepServer(copyId?: string) {
     if (!conflict || recovering) return
@@ -87,7 +130,7 @@ export function useLibrary() {
     try {
       fresh = await serverLibrary()
     } catch {
-      window.alert('无法读取服务器版本，请检查连接和管理员令牌。')
+      window.alert('无法读取服务器版本，请检查连接和登录状态。')
       return
     }
     let copy
@@ -125,14 +168,45 @@ export function useLibrary() {
       await flush()
     }
   }
+
   const [id, setId] = useState('')
   const selected = useRef('')
-  const song = db.songs.find((s) => s.id === id) || db.songs[0]
+  const rawSong = db.songs.find((s) => s.id === id) || db.songs[0]
+  const viewSong = useMemo(
+    () => (rawSong ? resolveSongView(rawSong, viewAssignVersionId) : undefined),
+    [rawSong, viewAssignVersionId]
+  )
+  const isPreviewVersion = Boolean(
+    rawSong &&
+    viewAssignVersionId &&
+    rawSong.activeAssignVersionId &&
+    viewAssignVersionId !== rawSong.activeAssignVersionId &&
+    rawSong.assignVersions?.some((v) => v.id === viewAssignVersionId)
+  )
   const activeSong = (data: WorkbenchDB) => data.songs.find(s => s.id === selected.current) || data.songs[0]
+
+  const isLocal = authMode === 'local'
+  const role = isLocal ? 'super_admin' : currentUser?.role
+  const isSuperAdmin = isLocal || role === 'super_admin'
+  const isGroupAdmin = !isLocal && role === 'group_admin'
+  const isReviewer = !isLocal && role === 'reviewer'
+  const isReadOnlyMember = !isLocal && role === 'member'
+  const useWholeDbSync = isSuperAdmin
+  const canEditFull = isSuperAdmin || isGroupAdmin
+  const canEditLight = isSuperAdmin || isGroupAdmin || isReviewer
+  const canReview = isSuperAdmin || isGroupAdmin || isReviewer
+  const canManageAudio = isSuperAdmin || isGroupAdmin
+  const canManageUsers = !isLocal && (role === 'super_admin' || role === 'group_admin')
+  const canReorderGroups = isSuperAdmin
+  const canReorderSongs = (groupId: string) =>
+    isSuperAdmin || (isGroupAdmin && Boolean(currentUser?.groupIds.includes(groupId)))
+  const canManageSettings = isSuperAdmin
+
   function show(data: WorkbenchDB) {
     state.current = data
     render(data)
   }
+
   function merge(rows: Incoming[]) {
     const fresh = rows.filter(({ comment }) => !known.current.has(comment.id))
     if (!fresh.length) return
@@ -144,15 +218,103 @@ export function useLibrary() {
     }
     show(data)
   }
+
+  function preserveServerSongFields(prevSongs: Song[], nextSongs: Song[]) {
+    const prevById = new Map(prevSongs.map((s) => [s.id, s]))
+    return nextSongs.map((s) => {
+      const prev = prevById.get(s.id)
+      const out = { ...s }
+      if (prev?.shareToken) out.shareToken = prev.shareToken
+      else if (prev && !('shareToken' in s)) delete out.shareToken
+      if (prev?.audioTracks) out.audioTracks = prev.audioTracks
+      else if (prev && !prev.audioTracks) delete out.audioTracks
+      return out
+    })
+  }
+
+  function applyServerRev(rev?: number) {
+    if (typeof rev === 'number' && rev >= 0) {
+      show({ ...state.current, rev })
+    }
+  }
+
+  async function flushScoped(): Promise<boolean> {
+    if (authModeRef.current !== 'users' || userRef.current?.role !== 'group_admin') return true
+    while (dirtySongIds.current.size > 0 || dirtyDict.current) {
+      const songIdsToSave = [...dirtySongIds.current]
+      const saveDict = dirtyDict.current
+      dirtySongIds.current.clear()
+      dirtyDict.current = false
+      try {
+        for (const sid of songIdsToSave) {
+          const target = state.current.songs.find((s) => s.id === sid)
+          if (!target) continue
+          const res = await saveSongScoped(target, [...known.current])
+          const next = structuredClone(state.current)
+          if (typeof res.rev === 'number') next.rev = res.rev
+          if (res.song) {
+            const idx = next.songs.findIndex((s) => s.id === sid)
+            if (idx >= 0) {
+              // Keep newer local edits if user kept typing while request was in flight.
+              if (dirtySongIds.current.has(sid)) {
+                next.songs[idx] = {
+                  ...next.songs[idx],
+                  shareToken: res.song.shareToken,
+                  audioTracks: res.song.audioTracks,
+                }
+              } else {
+                next.songs[idx] = res.song
+              }
+            }
+          }
+          show(next)
+          if (res.added?.length) merge(res.added)
+        }
+        if (saveDict) {
+          const res = await saveCustomDictApi(state.current.customDict)
+          applyServerRev(res.rev)
+        }
+      } catch (e) {
+        for (const sid of songIdsToSave) dirtySongIds.current.add(sid)
+        if (saveDict) dirtyDict.current = true
+        if (e instanceof ConflictError) {
+          setStatus('版本冲突 · 重试')
+          return false
+        }
+        setStatus('保存失败 · 重试')
+        return false
+      }
+    }
+    pending.current = false
+    setStatus('已保存')
+    return true
+  }
+
   async function flush(): Promise<boolean> {
     if (share !== null) return true
     if (blocked.current) return false
+    if (authModeRef.current === 'users') {
+      const r = userRef.current?.role
+      if (r === 'member' || r === 'reviewer') return true
+      if (r === 'group_admin') {
+        clearTimeout(timer.current)
+        if (saving.current) return saving.current
+        saving.current = flushScoped()
+        try {
+          return await saving.current
+        } finally {
+          saving.current = null
+        }
+      }
+    }
     clearTimeout(timer.current)
     if (saving.current) return saving.current
     saving.current = (async () => {
       if (!pending.current && statusRef.current.includes('重试')) {
         try {
-          const fresh = await fetchDB()
+          const fresh = authModeRef.current === 'users'
+            ? { db: await serverLibrary(), backendOnline: true, pending: undefined, conflict: undefined }
+            : await fetchDB()
           if (!fresh.backendOnline) return false
           if (!pending.current) {
             show(fresh.db)
@@ -192,7 +354,7 @@ export function useLibrary() {
         if (!result || result === 'error') {
           if (!result) uncertain.current = snapshot
           pending.current = true
-          const cached = cacheDB(state.current, [...known.current])
+          const cached = authModeRef.current === 'local' ? cacheDB(state.current, [...known.current]) : true
           setStatus(!cached ? '保存失败 · 重试' : result === 'error' ? '服务器错误 · 重试' : '仅本地 · 重试')
           return false
         }
@@ -202,7 +364,13 @@ export function useLibrary() {
         const next = { ...(reconciled && !editedSinceSnapshot ? reconciled : state.current), rev: result.rev }
         if (reconciled && editedSinceSnapshot) {
           const tokens = new Map(reconciled.songs.map(s => [s.id, s.shareToken]))
-          next.songs = next.songs.map(s => tokens.has(s.id) ? { ...s, shareToken: tokens.get(s.id) } : s)
+          const tracks = new Map(reconciled.songs.map(s => [s.id, s.audioTracks]))
+          next.songs = next.songs.map(s => {
+            const updated = { ...s }
+            if (tokens.has(s.id)) updated.shareToken = tokens.get(s.id)
+            if (tracks.has(s.id)) updated.audioTracks = tracks.get(s.id)
+            return updated
+          })
         }
         const llm = next.settings.llm
         if (snapshot.settings.llm.endpoint === llm.endpoint &&
@@ -220,9 +388,9 @@ export function useLibrary() {
         }
         show(next)
         merge(result.added)
-        if (pending.current) cacheDB(state.current, [...known.current])
+        if (pending.current && authModeRef.current === 'local') cacheDB(state.current, [...known.current])
       }
-      cacheDB(state.current)
+      if (authModeRef.current === 'local') cacheDB(state.current)
       setStatus('已保存')
       return true
     })()
@@ -232,22 +400,21 @@ export function useLibrary() {
       saving.current = null
     }
   }
+
   function commit(fn: (draft: WorkbenchDB) => void) {
     if (blocked.current) return
-    const data = structuredClone(state.current)
-    const songs = data.songs
+    if (authModeRef.current === 'users' && (userRef.current?.role === 'member' || userRef.current?.role === 'reviewer')) {
+      return
+    }
+    const prev = state.current
+    const data = structuredClone(prev)
+    const songsBefore = data.songs
     fn(data)
-    if (songs !== data.songs) {
-      const tokens = new Map(state.current.songs.map(s => [s.id, s.shareToken]))
-      data.songs = data.songs.map(s => {
-        const token = tokens.get(s.id)
-        if (token) return { ...s, shareToken: token }
-        const { shareToken: _, ...rest } = s
-        return rest
-      })
+    if (songsBefore !== data.songs) {
+      data.songs = preserveServerSongFields(prev.songs, data.songs)
     }
     const llm = data.settings.llm
-    if (llm.endpoint !== state.current.settings.llm.endpoint || llm.clearApiKey) {
+    if (llm.endpoint !== prev.settings.llm.endpoint || llm.clearApiKey) {
       llm.hasApiKey = false
       llm.storedEndpointMatches = false
     }
@@ -255,12 +422,31 @@ export function useLibrary() {
     show(data)
     if (share !== null) return
     knownIds(data).forEach((k) => known.current.add(k))
+
+    if (authModeRef.current === 'users' && userRef.current?.role === 'group_admin') {
+      // Detect modified songs / customDict and route through scoped endpoints.
+      const prevSongs = new Map(prev.songs.map((s) => [s.id, JSON.stringify(s)]))
+      for (const s of data.songs) {
+        if (prevSongs.get(s.id) !== JSON.stringify(s)) dirtySongIds.current.add(s.id)
+      }
+      if (JSON.stringify(prev.customDict) !== JSON.stringify(data.customDict)) {
+        dirtyDict.current = true
+      }
+      if (dirtySongIds.current.size === 0 && !dirtyDict.current) return
+      pending.current = true
+      setStatus('保存中…')
+      clearTimeout(timer.current)
+      timer.current = window.setTimeout(flush, 400)
+      return
+    }
+
     pending.current = true
     setStatus('保存中…')
-    cacheDB(data, [...known.current])
+    if (authModeRef.current === 'local') cacheDB(data, [...known.current])
     clearTimeout(timer.current)
     timer.current = window.setTimeout(flush, 400)
   }
+
   function mergeSharedComment(comment: ReviewComment) {
     if (share === null) return
     commit(d => {
@@ -268,6 +454,7 @@ export function useLibrary() {
       if (target && !target.comments.some(c => c.id === comment.id)) target.comments.push(comment)
     })
   }
+
   async function refreshShare(token: string, initial = false) {
     const seq = ++shareSeq.current
     try {
@@ -288,34 +475,124 @@ export function useLibrary() {
       return false
     }
   }
+
   async function load(token = '') {
     setAdminToken(token)
     setError('')
     try {
       if (share !== null) {
         if (!(await refreshShare(share, true))) return
-      } else {
-        const { db, backendOnline, pending: retry, conflict: stale } = await fetchDB()
-        known.current = new Set(retry || knownIds(db))
-        show(db)
-        if (!backendOnline) setStatus('仅本地 · 重试')
-        if (stale) pause(stale)
-        if (retry) {
-          pending.current = true
-          void flush()
+        requireLogin(false)
+        setReady(true)
+        return
+      }
+      let mode: 'local' | 'users' = 'local'
+      let user: AuthUser | null = null
+      let meOffline = false
+      try {
+        const me = await fetchAuthMe()
+        mode = me.authMode
+        user = me.user
+      } catch (err) {
+        if (err instanceof AdminRequired) {
+          updateAuth('local', null)
+          requireLogin(true)
+          if (token) setError('管理员令牌无效')
+          return
         }
+        meOffline = true
+      }
+
+      if (mode === 'users') {
+        clearCachedDB()
+        updateAuth('users', user)
+        if (!user) {
+          show(blank)
+          clearHistory()
+          requireLogin(true)
+          setReady(false)
+          return
+        }
+        const fresh = await serverLibrary()
+        known.current = new Set(knownIds(fresh))
+        dirtySongIds.current.clear()
+        dirtyDict.current = false
+        pending.current = false
+        blocked.current = false
+        show(fresh)
+        setStatus('已保存')
+        requireLogin(false)
+        setReady(true)
+        return
+      }
+
+      updateAuth('local', null)
+      const { db: loaded, backendOnline, pending: retry, conflict: stale } = await fetchDB()
+      known.current = new Set(retry || knownIds(loaded))
+      show(loaded)
+      if (!backendOnline || meOffline) setStatus('仅本地 · 重试')
+      if (stale) pause(stale)
+      if (retry) {
+        pending.current = true
+        void flush()
       }
       requireLogin(false)
       setReady(true)
     } catch (e) {
       if (e instanceof AdminRequired) {
         requireLogin(true)
-        if (token) setError('管理员令牌无效')
+        if (token) setError(authModeRef.current === 'users' ? '登录已过期，请重新登录' : '管理员令牌无效')
         return
       }
       setError((e as Error).message)
     }
   }
+
+  async function loginWithPassword(username: string, password: string) {
+    setError('')
+    const { user } = await loginUser(username.trim(), password)
+    updateAuth('users', user)
+    clearCachedDB()
+    selected.current = ''
+    setId('')
+    setViewAssignVersionId(undefined)
+    clearHistory()
+    await load()
+  }
+
+  async function logout() {
+    clearTimeout(timer.current)
+    pending.current = false
+    dirtySongIds.current.clear()
+    dirtyDict.current = false
+    blocked.current = false
+    setConflict(undefined)
+    await logoutUser()
+    clearCachedDB()
+    updateAuth('users', null)
+    selected.current = ''
+    setId('')
+    setViewAssignVersionId(undefined)
+    clearHistory()
+    show(blank)
+    setReady(false)
+    requireLogin(true)
+    setError('')
+  }
+
+  async function refreshFromServer() {
+    const fresh = await serverLibrary()
+    known.current = new Set(knownIds(fresh))
+    dirtySongIds.current.clear()
+    dirtyDict.current = false
+    pending.current = false
+    blocked.current = false
+    clearHistory()
+    show(fresh)
+    if (authModeRef.current === 'local') cacheDB(fresh)
+    setStatus('已保存')
+  }
+
   useEffect(() => {
     void load()
     const leave = (e: BeforeUnloadEvent) => {
@@ -327,6 +604,7 @@ export function useLibrary() {
     window.addEventListener('beforeunload', leave)
     return () => window.removeEventListener('beforeunload', leave)
   }, [])
+
   useEffect(() => {
     if (!ready) return
     async function sync() {
@@ -353,14 +631,25 @@ export function useLibrary() {
           known.current = new Set(knownIds(fresh))
           clearHistory()
           show(fresh)
-          cacheDB(fresh)
+          if (authModeRef.current === 'local') cacheDB(fresh)
           return
         }
-        if (!song?.shareToken) return
-        const refreshed = await fetchSharedSong(song.shareToken)
-        if (!stable()) return
-        merge(refreshed.comments.map((comment) => ({ songId: song.id, comment })))
-      } catch {}
+        if (authModeRef.current === 'local' || userRef.current?.role === 'super_admin' || userRef.current?.role === 'group_admin') {
+          if (!rawSong?.shareToken) return
+          const refreshed = await fetchSharedSong(rawSong.shareToken)
+          if (!stable()) return
+          merge(refreshed.comments.map((comment) => ({ songId: rawSong.id, comment })))
+        }
+      } catch (e) {
+        if (e instanceof AdminRequired && authModeRef.current === 'users') {
+          updateAuth('users', null)
+          clearCachedDB()
+          show(blank)
+          setReady(false)
+          requireLogin(true)
+          setError('登录已失效，请重新登录')
+        }
+      }
     }
     const interval = setInterval(sync, 20000)
     window.addEventListener('focus', sync)
@@ -368,7 +657,8 @@ export function useLibrary() {
       clearInterval(interval)
       window.removeEventListener('focus', sync)
     }
-  }, [ready, song?.id, song?.shareToken])
+  }, [ready, rawSong?.id, rawSong?.shareToken])
+
   const past = useRef<HistoryEntry[]>([]),
     future = useRef<HistoryEntry[]>([]),
     last = useRef('')
@@ -385,9 +675,13 @@ export function useLibrary() {
     clearHistory()
     selected.current = value
     setId(value)
+    setViewAssignVersionId(undefined)
   }
   function change(fn: (song: Song, db: WorkbenchDB) => void, group?: string) {
-    if (share !== null || !song || epoch !== historyEpoch.current || song.id !== activeSong(state.current)?.id) return
+    if (share !== null || !rawSong || epoch !== historyEpoch.current || rawSong.id !== activeSong(state.current)?.id) return
+    if (authModeRef.current === 'users' && (userRef.current?.role === 'member' || userRef.current?.role === 'reviewer')) {
+      return
+    }
     commit((d) => {
       const s = activeSong(d)!
       const previous = past.current.at(-1)
@@ -413,6 +707,9 @@ export function useLibrary() {
     })
   }
   function undo(redo = false) {
+    if (authModeRef.current === 'users' && (userRef.current?.role === 'member' || userRef.current?.role === 'reviewer')) {
+      return
+    }
     const current = activeSong(state.current)
     const stack = (redo ? future : past).current
     const target = (redo ? past : future).current
@@ -430,11 +727,12 @@ export function useLibrary() {
         inverse.dict.push({ surface, before: after, after: before })
       }
       const idx = d.songs.findIndex(s => s.id === current.id)
-      // Song history does not roll back other reviewers or library settings.
+      // Song history does not roll back other reviewers, server audio tracks, or library settings.
       d.songs[idx] = {
         ...entry.song,
         comments: d.songs[idx].comments,
         shareToken: current.shareToken,
+        audioTracks: current.audioTracks,
         updatedAt: now(),
       }
       stack.pop()
@@ -442,16 +740,284 @@ export function useLibrary() {
       target.push(inverse)
     })
   }
+
+  // Scoped direct API actions (used in users mode for group_admin / reviewer, and for order/audio).
+  async function saveCommentAction(songId: string, comment: ReviewComment): Promise<ReviewComment> {
+    if (authModeRef.current === 'users') {
+      const res = await createCommentApi(songId, comment)
+      const next = structuredClone(state.current)
+      if (typeof res.rev === 'number') next.rev = res.rev
+      const s = next.songs.find((x) => x.id === songId)
+      if (s) {
+        const existingIdx = s.comments.findIndex((c) => c.id === res.comment.id)
+        if (existingIdx >= 0) s.comments[existingIdx] = res.comment
+        else s.comments.push(res.comment)
+      }
+      known.current.add(res.comment.id)
+      show(next)
+      return res.comment
+    }
+    commit((d) => {
+      const s = d.songs.find((x) => x.id === songId)
+      if (!s) return
+      s.comments.push(comment)
+      s.updatedAt = now()
+      if (comment.author) d.settings.reviewerName = comment.author
+    })
+    return comment
+  }
+
+  async function updateCommentAction(
+    songId: string,
+    commentId: string,
+    patch: Partial<ReviewComment>
+  ): Promise<ReviewComment | undefined> {
+    if (authModeRef.current === 'users') {
+      const res = await updateCommentApi(songId, commentId, patch)
+      const next = structuredClone(state.current)
+      if (typeof res.rev === 'number') next.rev = res.rev
+      const s = next.songs.find((x) => x.id === songId)
+      if (s) {
+        const idx = s.comments.findIndex((c) => c.id === commentId)
+        if (idx >= 0) s.comments[idx] = res.comment
+        else s.comments.push(res.comment)
+      }
+      show(next)
+      return res.comment
+    }
+    let updated: ReviewComment | undefined
+    commit((d) => {
+      const s = d.songs.find((x) => x.id === songId)
+      const item = s?.comments.find((c) => c.id === commentId)
+      if (!s || !item) return
+      Object.assign(item, patch, { updatedAt: now() })
+      if (Array.isArray(patch.targetMemberIds) && patch.targetMemberIds.length === 0) {
+        delete item.targetMemberIds
+      }
+      s.updatedAt = now()
+      updated = item
+    })
+    return updated
+  }
+
+  async function deleteCommentAction(songId: string, commentId: string): Promise<void> {
+    if (authModeRef.current === 'users') {
+      const res = await deleteCommentApi(songId, commentId)
+      const next = structuredClone(state.current)
+      if (typeof res.rev === 'number') next.rev = res.rev
+      const s = next.songs.find((x) => x.id === songId)
+      if (s) s.comments = s.comments.filter((c) => c.id !== commentId)
+      show(next)
+      return
+    }
+    commit((d) => {
+      const s = d.songs.find((x) => x.id === songId)
+      if (!s) return
+      s.comments = s.comments.filter((c) => c.id !== commentId)
+      s.updatedAt = now()
+    })
+  }
+
+  async function patchReviewerEditsAction(
+    songId: string,
+    payload: {
+      tokenEdits?: Array<{
+        lineId: string
+        tokenId: string
+        reading?: string
+        romaji?: string
+        marks?: VocalMark[]
+      }>
+      lineTimestamps?: Array<{ lineId: string; timestamp: number | null }>
+    }
+  ): Promise<void> {
+    const res = await saveReviewerEditsApi(songId, payload)
+    const next = structuredClone(state.current)
+    if (typeof res.rev === 'number') next.rev = res.rev
+    const idx = next.songs.findIndex((s) => s.id === songId)
+    if (idx >= 0) next.songs[idx] = res.song
+    show(next)
+  }
+
+  async function saveGroupAction(group: GroupPreset, isNew: boolean, syncSongs = false): Promise<void> {
+    if (authModeRef.current === 'users') {
+      if (isNew) {
+        const res = await createGroupApi(group)
+        const next = structuredClone(state.current)
+        if (typeof res.rev === 'number') next.rev = res.rev
+        next.groups.push(res.group)
+        show(next)
+        return
+      }
+      if (syncSongs && dirtySongIds.current.size > 0) {
+        await flush()
+      }
+      const res = await updateGroupApi(group, syncSongs)
+      const next = structuredClone(state.current)
+      if (typeof res.rev === 'number') next.rev = res.rev
+      const gIdx = next.groups.findIndex((g) => g.id === group.id)
+      if (gIdx >= 0) next.groups[gIdx] = res.group
+      else next.groups.push(res.group)
+      if (Array.isArray(res.songs)) {
+        const updatedMap = new Map(res.songs.map((s) => [s.id, s]))
+        next.songs = next.songs.map((s) => updatedMap.get(s.id) || s)
+      }
+      show(next)
+      if (syncSongs && rawSong?.groupId === group.id) clearHistory()
+      return
+    }
+    commit((d) => {
+      if (isNew) d.groups.push(group)
+      else {
+        const gIdx = d.groups.findIndex((x) => x.id === group.id)
+        if (gIdx >= 0) d.groups[gIdx] = group
+      }
+    })
+  }
+
+  async function deleteGroupAction(groupId: string): Promise<void> {
+    if (authModeRef.current === 'users') {
+      const res = await deleteGroupApi(groupId)
+      const next = structuredClone(state.current)
+      if (typeof res.rev === 'number') next.rev = res.rev
+      next.groups = next.groups.filter((g) => g.id !== groupId)
+      next.songs = next.songs.filter((s) => s.groupId !== groupId)
+      show(next)
+      if (rawSong?.groupId === groupId) choose(next.songs[0]?.id || '')
+      return
+    }
+    let nextId = ''
+    commit((d) => {
+      d.groups = d.groups.filter((g) => g.id !== groupId)
+      d.songs = d.songs.filter((s) => s.groupId !== groupId)
+      nextId = d.songs[0]?.id || ''
+    })
+    if (rawSong?.groupId === groupId) choose(nextId)
+  }
+
+  async function deleteSongAction(songId: string): Promise<string> {
+    if (authModeRef.current === 'users' && userRef.current?.role === 'group_admin') {
+      dirtySongIds.current.delete(songId)
+      const res = await deleteSongScoped(songId)
+      const next = structuredClone(state.current)
+      if (typeof res.rev === 'number') next.rev = res.rev
+      next.songs = next.songs.filter((s) => s.id !== songId)
+      show(next)
+      const nextId = next.songs[0]?.id || ''
+      if (songId === rawSong?.id) choose(nextId)
+      return nextId
+    }
+    let nextId = ''
+    commit((d) => {
+      d.songs = d.songs.filter((x) => x.id !== songId)
+      nextId = d.songs[0]?.id || ''
+    })
+    if (songId === rawSong?.id) choose(nextId)
+    return nextId
+  }
+
+  async function reorderLibraryAction(payload: {
+    groupIds?: string[]
+    songOrderByGroup?: Record<string, string[]>
+  }): Promise<void> {
+    // Optimistically update local state.
+    const prev = state.current
+    const next = structuredClone(prev)
+    if (payload.groupIds) {
+      const byId = new Map(next.groups.map((g) => [g.id, g]))
+      const ordered: GroupPreset[] = []
+      for (const gid of payload.groupIds) {
+        const g = byId.get(gid)
+        if (g) {
+          ordered.push(g)
+          byId.delete(gid)
+        }
+      }
+      for (const g of byId.values()) ordered.push(g)
+      next.groups = ordered
+    }
+    if (payload.songOrderByGroup) {
+      for (const [gid, songIds] of Object.entries(payload.songOrderByGroup)) {
+        const orderMap = new Map(songIds.map((sid, i) => [sid, i]))
+        for (const s of next.songs) {
+          if (s.groupId === gid && orderMap.has(s.id)) s.order = orderMap.get(s.id)!
+        }
+      }
+    }
+    show(next)
+    if (authModeRef.current === 'users') {
+      try {
+        const res = await saveLibraryOrderApi(payload)
+        applyServerRev(res.rev)
+      } catch (err) {
+        show(prev)
+        throw err
+      }
+    } else {
+      try {
+        const res = await saveLibraryOrderApi(payload)
+        applyServerRev(res.rev)
+        if (authModeRef.current === 'local') cacheDB(state.current)
+      } catch {
+        commit((d) => {
+          d.groups = next.groups
+          const orders = new Map(next.songs.map((s) => [s.id, s.order]))
+          d.songs.forEach((s) => {
+            if (orders.has(s.id)) s.order = orders.get(s.id)
+          })
+        })
+      }
+    }
+  }
+
+  function applyAudioTracks(songId: string, audioTracks: AudioTrack[], rev?: number) {
+    const next = structuredClone(state.current)
+    if (typeof rev === 'number') next.rev = rev
+    const s = next.songs.find((x) => x.id === songId)
+    if (s) s.audioTracks = audioTracks
+    show(next)
+  }
+
+  function applyGroupLlmStatus(groupId: string, llm: GroupPreset['llm']) {
+    const next = structuredClone(state.current)
+    const g = next.groups.find((x) => x.id === groupId)
+    if (g) g.llm = llm
+    show(next)
+  }
+
   return {
     db,
-    song,
+    song: viewSong,
+    rawSong,
     ready,
     error,
+    authMode,
+    currentUser,
+    isLocal,
+    isSuperAdmin,
+    isGroupAdmin,
+    isReviewer,
+    isReadOnlyMember,
+    useWholeDbSync,
+    canEditFull,
+    canEditLight,
+    canReview,
+    canManageAudio,
+    canManageUsers,
+    canReorderGroups,
+    canReorderSongs,
+    canManageSettings,
+    viewAssignVersionId,
+    setViewAssignVersionId,
+    isPreviewVersion,
     shareExpired,
     mergeSharedComment,
     status,
     login,
     load,
+    loginWithPassword,
+    logout,
+    refreshFromServer,
     conflict,
     keepServer,
     recovering,
@@ -461,7 +1027,17 @@ export function useLibrary() {
     commit,
     flush,
     undo,
-    canUndo: !!song && past.current.at(-1)?.song.id === song.id,
-    canRedo: !!song && future.current.at(-1)?.song.id === song.id,
+    canUndo: canEditFull && !!rawSong && past.current.at(-1)?.song.id === rawSong.id,
+    canRedo: canEditFull && !!rawSong && future.current.at(-1)?.song.id === rawSong.id,
+    saveCommentAction,
+    updateCommentAction,
+    deleteCommentAction,
+    patchReviewerEditsAction,
+    saveGroupAction,
+    deleteGroupAction,
+    deleteSongAction,
+    reorderLibraryAction,
+    applyAudioTracks,
+    applyGroupLlmStatus,
   }
 }

@@ -124,7 +124,13 @@ function buildA3Columns(sections: LyricSection[]): DisplaySection[][] {
 }
 
 export default function SheetExportView() {
-  const { song, db, notify } = useStudio()
+  const { song, rawSong, db, notify, isReadOnlyMember, viewAssignVersionId } = useStudio()
+  const activeVersionName =
+    rawSong.assignVersions && rawSong.assignVersions.length > 1
+      ? rawSong.assignVersions.find(
+          (v) => v.id === (viewAssignVersionId || rawSong.activeAssignVersionId)
+        )?.name
+      : undefined
   const [o, set] = useState({ ...defaults, cn: false }),
     [legend, showLegend] = useState(false),
     [comments, showComments] = useState(false)
@@ -243,7 +249,7 @@ export default function SheetExportView() {
                     song.comments.map((c, j) => (c.lineId === 'GLOBAL' ? <b key={c.id}>{j + 1}</b> : null))}
                 </h1>
                 <div>
-                  {[song.subtitle, song.version, song.bpm ? 'BPM ' + song.bpm : '', song.musicalKey]
+                  {[song.subtitle, song.version, activeVersionName, song.bpm ? 'BPM ' + song.bpm : '', song.musicalKey]
                     .filter(Boolean)
                     .join('　·　')}
                 </div>
@@ -364,28 +370,32 @@ export default function SheetExportView() {
           <Image />
           {busy ? '生成中…' : '导出 PNG 图片'}
         </button>
-        <button className="border" onClick={() => exportStandaloneHtml(song, paper.current!, a4)}>
-          <Code2 />
-          {a4 ? '导出离线 HTML' : '导出单页离线 HTML'}
-        </button>
-        <button onClick={() => exportLrc(song)}>
-          <Download />
-          导出 LRC 歌词
-        </button>
-        {(['plain', 'bracket', 'kana'] as const).map((m, i) => (
-          <button key={m} onClick={() => exportPlainText(song, m)}>
-            <FileText />
-            {['导出纯文本', '括号注音 TXT', '纯假名 TXT'][i]}
-          </button>
-        ))}
-        <button onClick={() => exportSongJson(song, db.customDict)}>
-          <Download />
-          导出工程 JSON
-        </button>
-        <button onClick={() => copyText(buildReviewMarkdown(song), notify)}>
-          <Copy />
-          复制批阅 Markdown
-        </button>
+        {!isReadOnlyMember && (
+          <>
+            <button className="border" onClick={() => exportStandaloneHtml(song, paper.current!, a4)}>
+              <Code2 />
+              {a4 ? '导出离线 HTML' : '导出单页离线 HTML'}
+            </button>
+            <button onClick={() => exportLrc(song)}>
+              <Download />
+              导出 LRC 歌词
+            </button>
+            {(['plain', 'bracket', 'kana'] as const).map((m, i) => (
+              <button key={m} onClick={() => exportPlainText(song, m)}>
+                <FileText />
+                {['导出纯文本', '括号注音 TXT', '纯假名 TXT'][i]}
+              </button>
+            ))}
+            <button onClick={() => exportSongJson(song, db.customDict)}>
+              <Download />
+              导出工程 JSON
+            </button>
+            <button onClick={() => copyText(buildReviewMarkdown(song), notify)}>
+              <Copy />
+              复制批阅 Markdown
+            </button>
+          </>
+        )}
       </aside>
     </div>
   )

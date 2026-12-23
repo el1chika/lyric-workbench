@@ -312,3 +312,95 @@ test('prepareSettingsRestore 剥离 API Key 并拒绝混合或畸形数据', () 
     assert.throws(() => prepareSettingsRestore(bad))
   }
 })
+
+test('多版本歌割、定向成员批注、order 往返重映射并剥离 audioTracks 与 GroupPreset.llm', () => {
+  const db = library()
+  const richProject = structuredClone(project)
+  richProject.song.order = 3
+  richProject.song.audioTracks = [
+    {
+      id: 'trk-1', label: 'Demo', filename: 'demo.mp3', bitrateKbps: 256,
+      sizeBytes: 1024, isDefault: true, uploadedAt: '2025-01-01T00:00:00Z',
+    },
+  ]
+  richProject.song.assignVersions = [
+    {
+      id: 'ver-1', name: '原版',
+      assignments: { t: ['a', 'b'], u: ['ALL'] },
+      marks: { t: ['breath'] },
+      createdAt: '2025-01-01T00:00:00Z', updatedAt: '2025-01-01T00:00:00Z',
+    },
+    {
+      id: 'ver-2', name: '代役版',
+      assignments: { t: ['b'] },
+      marks: { u: ['sustain'] },
+      createdAt: '2025-01-02T00:00:00Z', updatedAt: '2025-01-02T00:00:00Z',
+    },
+  ]
+  richProject.song.activeAssignVersionId = 'ver-2'
+  richProject.song.comments[0].targetMemberIds = ['a']
+  richProject.song.comments[0].authorUserId = 'usr-old'
+  richProject.song.comments[0].assignVersionId = 'ver-1'
+
+  const plan = prepareSongImport(richProject, db, uid)
+  plan.apply(db)
+  const imported = db.songs[0]
+  assert.equal('audioTracks' in imported, false)
+  assert.equal(imported.order, 3)
+  assert.equal(imported.assignVersions.length, 2)
+  assert.equal('authorUserId' in imported.comments[0], false)
+
+  // Local group 'g' swapped member IDs: 甲 -> b, 乙 -> a
+  const [newT, newU] = imported.sections[0].lines[0].tokens
+  const [newV1, newV2] = imported.assignVersions
+  assert.notEqual(newV1.id, 'ver-1')
+  assert.equal(imported.activeAssignVersionId, newV2.id)
+  assert.deepEqual(newV1.assignments[newT.id], ['b', 'a'])
+  assert.deepEqual(newV1.assignments[newU.id], ['ALL'])
+  assert.deepEqual(newV1.marks[newT.id], ['breath'])
+  assert.deepEqual(newV2.assignments[newT.id], ['a'])
+  assert.deepEqual(newV2.marks[newU.id], ['sustain'])
+  assert.deepEqual(imported.comments[0].targetMemberIds, ['b'])
+  assert.equal(imported.comments[0].assignVersionId, newV1.id)
+
+  // Full backup strips GroupPreset.llm and Song.audioTracks while keeping assignVersions / targetMemberIds / order
+  const full = {
+    type: 'lyric-workbench-backup',
+    version: 1,
+    groups: [{
+      id: 'g1', name: '团体', createdAt: '2025-01-01T00:00:00Z',
+      members: [member('a', '甲'), member('b', '乙')],
+      llm: { endpoint: 'https://secret.example/v1', model: 'm1', hasApiKey: true, hasStoredKey: true },
+    }],
+    songs: [{
+      ...structuredClone(richProject.song),
+      createdAt: '2025-01-01T00:00:00Z',
+      updatedAt: '2025-01-02T00:00:00Z',
+    }],
+  }
+  const restored = prepareFullBackupRestore(full, {
+    version: 1, groups: [], songs: [], customDict: [],
+    settings: { reviewerName: '', llm: { endpoint: '', apiKey: '', model: '' } },
+  })
+  assert.equal('llm' in restored.groups[0], false)
+  assert.equal('audioTracks' in restored.songs[0], false)
+  assert.equal(restored.songs[0].order, 3)
+  assert.equal(restored.songs[0].activeAssignVersionId, 'ver-2')
+  assert.deepEqual(restored.songs[0].comments[0].targetMemberIds, ['a'])
+
+  // Reject malformed assignVersions & targetMemberIds
+  for (const mutate of [
+    s => s.activeAssignVersionId = 'missing-ver',
+    s => s.assignVersions[1].id = 'ver-1',
+    s => s.assignVersions[0].assignments = { 'bad-token': ['a'] },
+    s => s.assignVersions[0].assignments = { t: ['missing-member'] },
+    s => s.assignVersions[0].assignments = { t: ['ALL', 'a'] },
+    s => s.assignVersions[0].marks = { 'bad-token': ['breath'] },
+    s => s.comments[0].targetMemberIds = ['missing-member'],
+    s => s.comments[0].targetMemberIds = ['ALL'],
+  ]) {
+    const broken = structuredClone(richProject)
+    mutate(broken.song)
+    assert.throws(() => prepareSongImport(broken, db, uid))
+  }
+})

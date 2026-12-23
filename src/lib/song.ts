@@ -2,7 +2,33 @@ import type { CustomDictEntry, LyricLine, LyricSection, Member, SectionKind, Son
 import { containsKanji, katakanaToHiragana, splitRubySegments } from './kana'
 import { tokenizeLines } from './api'
 import { sameAssign } from './assign'
+import { pruneRemovedMemberFromVersions, remapAssignVersions, syncActiveVersionFromTokens } from './assignVersions'
 import { parseStructureByRules } from './structure'
+
+export type SongSortMode = 'custom' | 'updated' | 'title'
+
+export function sortSongs(songs: Song[], mode: SongSortMode): Song[] {
+  const indexed = songs.map((song, idx) => ({ song, idx }))
+  indexed.sort((a, b) => {
+    if (mode === 'updated') {
+      const ta = Date.parse(a.song.updatedAt || '')
+      const tb = Date.parse(b.song.updatedAt || '')
+      const na = Number.isFinite(ta) ? ta : -Infinity
+      const nb = Number.isFinite(tb) ? tb : -Infinity
+      if (na !== nb) return nb - na
+      return a.idx - b.idx
+    }
+    if (mode === 'title') {
+      const cmp = a.song.title.localeCompare(b.song.title, ['ja', 'zh-CN'], { numeric: true, sensitivity: 'base' })
+      return cmp !== 0 ? cmp : a.idx - b.idx
+    }
+    const oa = typeof a.song.order === 'number' && Number.isFinite(a.song.order) ? a.song.order : Infinity
+    const ob = typeof b.song.order === 'number' && Number.isFinite(b.song.order) ? b.song.order : Infinity
+    if (oa !== ob) return oa - ob
+    return a.idx - b.idx
+  })
+  return indexed.map((item) => item.song)
+}
 
 export const uid = () =>
   Array.from(crypto.getRandomValues(new Uint32Array(3)), (x) => x.toString(36)).join('-')
@@ -47,7 +73,11 @@ export const pastel = ['#f5bebe', '#fde0c2', '#d9d9d9', '#d9c9ee', '#b8e6c6', '#
 export function usePreset(song: Song, members: Member[]) {
   const ids = new Set(members.map((m) => m.id))
   for (const l of linesOf(song))
-    for (const t of l.tokens) t.assign = t.assign?.filter((id) => id === 'ALL' || ids.has(id))
+    for (const t of l.tokens) {
+      const next = t.assign?.filter((id) => id === 'ALL' || ids.has(id))
+      t.assign = next?.length ? next : undefined
+    }
+  pruneRemovedMemberFromVersions(song, ids)
   song.members = structuredClone(members)
 }
 export function remember(dict: CustomDictEntry[], surface: string, reading: string) {
@@ -147,8 +177,43 @@ function alignCharacters(old: string[], next: string[]) {
   return matches
 }
 
-export function retokenize(l: LyricLine, fresh: Omit<Token, 'id'>[], keep: boolean) {
+export function splitTokenWithRemap(song: Song, line: LyricLine, idx: number): Token[] {
+  const orig = line.tokens[idx]
+  if (!orig) return []
+  const parts = splitToken(orig)
+  const tokenMap = new Map([[orig.id, parts.map((p) => p.id)]])
+  remapAssignVersions(song, tokenMap, { skipVersionId: song.activeAssignVersionId })
+  line.tokens.splice(idx, 1, ...parts)
+  syncActiveVersionFromTokens(song)
+  return parts
+}
+export function mergeTokensWithRemap(song: Song, line: LyricLine, firstIdx: number): Token | undefined {
+  const a = line.tokens[firstIdx]
+  const b = line.tokens[firstIdx + 1]
+  if (!a || !b) return undefined
+  const merged = mergeTokens(a, b)
+  const tokenMap = new Map([
+    [a.id, [merged.id]],
+    [b.id, [merged.id]],
+  ])
+  remapAssignVersions(song, tokenMap, { skipVersionId: song.activeAssignVersionId })
+  line.tokens.splice(firstIdx, 2, merged)
+  syncActiveVersionFromTokens(song)
+  return merged
+}
+export function retokenize(
+  l: LyricLine,
+  fresh: Omit<Token, 'id'>[],
+  keep: boolean,
+  song?: Song
+): { tokenMap: Map<string, string[]>; markMap: Map<string, string[]> } {
   const breaks = new Set(l.lineBreakAfter)
+  const tokenMap = new Map<string, string[]>()
+  const markMap = new Map<string, string[]>()
+  for (const tk of l.tokens) {
+    tokenMap.set(tk.id, [])
+    markMap.set(tk.id, [])
+  }
   const old = l.tokens.flatMap((t, i) => {
     const chars = Array.from(t.surface)
     return chars.map((ch, j) => ({ ch, t, end: j === chars.length - 1, br: breaks.has(i) }))
@@ -175,6 +240,15 @@ export function retokenize(l: LyricLine, fresh: Omit<Token, 'id'>[], keep: boole
       const source = old[matches[offset + start]]?.t
       const id = source && !used.has(source.id) ? source.id : uid()
       used.add(id)
+      if (source) tokenMap.get(source.id)!.push(id)
+      // Also record any other matched old tokens folded into this new token span.
+      for (let k = start; k < stop; k++) {
+        const entry = old[matches[offset + k]]
+        if (!entry) continue
+        const list = tokenMap.get(entry.t.id)
+        if (list && !list.includes(id)) list.push(id)
+        if (entry.end) markMap.get(entry.t.id)!.push(id)
+      }
       const surface = chars.slice(start, stop).join('')
       const base = start === 0 && stop === chars.length ? part : {
         surface,
@@ -195,4 +269,9 @@ export function retokenize(l: LyricLine, fresh: Omit<Token, 'id'>[], keep: boole
   })
   l.tokens = tokens
   l.lineBreakAfter = nextBreaks
+  if (song) {
+    remapAssignVersions(song, tokenMap, { markMap, skipVersionId: song.activeAssignVersionId })
+    syncActiveVersionFromTokens(song)
+  }
+  return { tokenMap, markMap }
 }

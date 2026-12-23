@@ -15,13 +15,17 @@ import {
 import { useStudio, editable, useWindowKey } from './ui'
 import { formatTime } from '../lib/kana'
 import { linesOf } from '../lib/song'
+import { songAudioUrl } from '../lib/api'
 
 export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) {
-  const { audio, song, shared, mode, selected, nextLine, stamp, notify } = useStudio()
-  const canShortcutStamp = mode === 'edit' || mode === 'booth'
+  const { audio, song, rawSong, shared, mode, selected, nextLine, stamp, notify, canEditLight } = useStudio()
+  const serverTracks = shared ? [] : rawSong.audioTracks || []
+  const defaultTrack = serverTracks.find((t) => t.isDefault) || serverTracks[0]
+  const canShortcutStamp = canEditLight && (mode === 'edit' || mode === 'booth')
   const picker = useRef<HTMLInputElement>(null)
-  const [src, setSrc] = useState(''),
-    [name, setName] = useState('')
+  const [selectedTrackId, setSelectedTrackId] = useState<string>(() => defaultTrack?.id || '')
+  const [localBlobUrl, setLocalBlobUrl] = useState('')
+  const [localName, setLocalName] = useState('')
   const [time, setTime] = useState(0),
     [duration, setDuration] = useState(0),
     [speed, setSpeed] = useState(1)
@@ -40,6 +44,22 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
   const [playing, setPlaying] = useState(false)
   const loopTargetRef = useRef<number | null>(null)
   const loop = a !== undefined && b !== undefined
+
+  // Keep selectedTrackId valid if server tracks are added/deleted.
+  useEffect(() => {
+    if (!serverTracks.length) {
+      if (selectedTrackId) setSelectedTrackId('')
+      return
+    }
+    if (!selectedTrackId || !serverTracks.some((t) => t.id === selectedTrackId)) {
+      const next = serverTracks.find((t) => t.isDefault) || serverTracks[0]
+      setSelectedTrackId(next.id)
+    }
+  }, [serverTracks, selectedTrackId])
+
+  const activeServerTrack = serverTracks.find((t) => t.id === selectedTrackId)
+  const src = localBlobUrl || (activeServerTrack ? songAudioUrl(song.id, activeServerTrack.id) : '')
+
   const lines = linesOf(song)
     .filter((l) => l.timestamp !== undefined)
     .sort((a, b) => a.timestamp! - b.timestamp!)
@@ -62,9 +82,9 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
   }, [volume])
   useEffect(
     () => () => {
-      if (src) URL.revokeObjectURL(src)
+      if (localBlobUrl) URL.revokeObjectURL(localBlobUrl)
     },
-    [src]
+    [localBlobUrl]
   )
   function readDuration(el: HTMLAudioElement) {
     return Number.isFinite(el.duration) && el.duration > 0 ? el.duration : 0
@@ -73,6 +93,12 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
     loopTargetRef.current = null
     setA(undefined)
     setB(undefined)
+  }
+  function resetTransport() {
+    setPlaying(false)
+    setTime(0)
+    setDuration(0)
+    clearLoop()
   }
   function seek(n: number, fromLoop = false) {
     const el = audio.current
@@ -132,6 +158,8 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
       <audio
         src={src || undefined}
         ref={audio}
+        preload="metadata"
+        controlsList="nodownload"
         onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
@@ -173,22 +201,45 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
         onChange={(e) => {
           const file = e.target.files?.[0]
           if (!file) return
-          setPlaying(false)
-          setSrc(URL.createObjectURL(file))
-          setName(file.name)
-          setTime(0)
-          setDuration(0)
-          clearLoop()
+          resetTransport()
+          setLocalBlobUrl(URL.createObjectURL(file))
+          setLocalName(file.name)
           e.target.value = ''
         }}
       />
+      {serverTracks.length > 0 && (
+        <select
+          className="trackSwitch"
+          aria-label="切换音轨"
+          value={localBlobUrl ? '__LOCAL__' : selectedTrackId}
+          onChange={(e) => {
+            const val = e.target.value
+            if (val === '__LOCAL__') {
+              picker.current?.click()
+              return
+            }
+            resetTransport()
+            setLocalBlobUrl('')
+            setLocalName('')
+            setSelectedTrackId(val)
+          }}
+        >
+          {serverTracks.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.label}
+              {t.isDefault ? '（默认）' : ''}
+            </option>
+          ))}
+          {localBlobUrl && <option value="__LOCAL__">本机：{localName}</option>}
+        </select>
+      )}
       <button
         className="load border"
-        title={name || '选择本机音频，文件不会上传'}
+        title={localName || '选择本机音频临时试听，不会上传'}
         onClick={() => picker.current?.click()}
       >
         <FileAudio2 />
-        <span>{name || '加载 Demo'}</span>
+        <span>{localBlobUrl ? localName : serverTracks.length > 0 ? '本机音频' : '加载 Demo'}</span>
       </button>
       <div className="transport flex">
         <button title="后退 5 秒 (←)" disabled={!src} onClick={() => seek(time - 5)}>
@@ -321,7 +372,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
           <X size={14} />
         </button>
       </div>
-      {!shared && (
+      {!shared && canEditLight && (
         <button
           className="tint stamp"
           disabled={!selected || !duration}

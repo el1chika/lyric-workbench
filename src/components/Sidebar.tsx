@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState, type DragEvent } from 'react'
 import {
   PanelLeftClose,
   Plus,
@@ -10,10 +10,25 @@ import {
   Trash2,
   ChevronDown,
   Search as SearchIcon,
+  ArrowUp,
+  ArrowDown,
+  GripVertical,
+  ArrowUpDown,
+  Check,
 } from 'lucide-react'
 import { useStudio, Search } from './ui'
 import type { OpenDialog } from './Modals'
-import { linesOf, textOf } from '../lib/song'
+import { linesOf, sortSongs, textOf, type SongSortMode } from '../lib/song'
+
+const SORT_KEY = 'lyric_workbench_sort_mode_v1'
+
+function loadSortMode(): SongSortMode {
+  try {
+    const val = localStorage.getItem(SORT_KEY)
+    if (val === 'updated' || val === 'title' || val === 'custom') return val
+  } catch {}
+  return 'custom'
+}
 
 export default function Sidebar({
   open,
@@ -24,28 +39,140 @@ export default function Sidebar({
   choose: (id: string) => void
   collapse: (b: boolean) => void
 }) {
-  const { song, db, commit, openSettings, openGroup } = useStudio()
+  const {
+    song,
+    db,
+    isSuperAdmin,
+    canEditFull,
+    canManageSettings,
+    canManageUsers,
+    canReorderGroups,
+    canReorderSongs,
+    openSettings,
+    openGroup,
+    openUsers,
+    deleteSongAction,
+    reorderLibraryAction,
+    notify,
+  } = useStudio()
   const [q, search] = useState(''),
     [fold, setFold] = useState<string[]>([])
+  const [sortMode, setSortMode] = useState<SongSortMode>(loadSortMode)
+  const [reordering, setReordering] = useState(false)
+  const [dragGroupId, setDragGroupId] = useState<string | null>(null)
+  const [dragSong, setDragSong] = useState<{ groupId: string; songId: string } | null>(null)
+  const [overKey, setOverKey] = useState<string | null>(null)
+
   const needle = q.trim().toLowerCase()
+  const allowCustomReorder = sortMode === 'custom' && !needle
+  const canReorderAnyGroup = canReorderGroups && db.groups.length > 1
+  const canReorderAnySong = db.groups.some(
+    (g) => canReorderSongs(g.id) && db.songs.filter((s) => s.groupId === g.id).length > 1
+  )
+  const showReorderToggle = allowCustomReorder && (canReorderAnyGroup || canReorderAnySong)
+  const isReordering = showReorderToggle && reordering
+
+  useEffect(() => {
+    if (!showReorderToggle && reordering) {
+      setReordering(false)
+      setDragGroupId(null)
+      setDragSong(null)
+      setOverKey(null)
+    }
+  }, [showReorderToggle, reordering])
+
+  function updateSortMode(next: SongSortMode) {
+    setSortMode(next)
+    if (next !== 'custom') setReordering(false)
+    try { localStorage.setItem(SORT_KEY, next) } catch {}
+  }
+
   const groupsWithSongs = db.groups.map((g) => ({
     group: g,
-    list: db.songs.filter(
-      (s) =>
-        s.groupId === g.id &&
-        (!needle ||
-          [s.title, s.subtitle, g.name, ...linesOf(s).map(textOf)]
-            .join(' ')
-            .toLowerCase()
-            .includes(needle))
+    list: sortSongs(
+      db.songs.filter(
+        (s) =>
+          s.groupId === g.id &&
+          (!needle ||
+            [s.title, s.subtitle, g.name, ...linesOf(s).map(textOf)]
+              .join(' ')
+              .toLowerCase()
+              .includes(needle))
+      ),
+      sortMode
     ),
   }))
   const visibleGroups = needle ? groupsWithSongs.filter((x) => x.list.length > 0) : groupsWithSongs
   const visibleCount = visibleGroups.reduce((sum, x) => sum + x.list.length, 0)
+
   function openDialog(state: Parameters<OpenDialog>[0]) {
     if (window.innerWidth <= 1050) collapse(true)
     open(state)
   }
+
+  async function moveGroup(groupId: string, step: -1 | 1) {
+    const ids = db.groups.map((g) => g.id)
+    const idx = ids.indexOf(groupId)
+    const targetIdx = idx + step
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return
+    const nextIds = [...ids]
+    const [moved] = nextIds.splice(idx, 1)
+    nextIds.splice(targetIdx, 0, moved)
+    try {
+      await reorderLibraryAction({ groupIds: nextIds })
+    } catch (e) {
+      notify((e as Error).message || '团体排序失败')
+    }
+  }
+
+  async function dropGroup(targetGroupId: string) {
+    if (!dragGroupId || dragGroupId === targetGroupId) return
+    const ids = db.groups.map((g) => g.id)
+    const from = ids.indexOf(dragGroupId)
+    const to = ids.indexOf(targetGroupId)
+    if (from < 0 || to < 0) return
+    ids.splice(from, 1)
+    ids.splice(to, 0, dragGroupId)
+    setDragGroupId(null)
+    setOverKey(null)
+    try {
+      await reorderLibraryAction({ groupIds: ids })
+    } catch (e) {
+      notify((e as Error).message || '团体排序失败')
+    }
+  }
+
+  async function moveSong(groupId: string, songId: string, step: -1 | 1) {
+    const ids = sortSongs(db.songs.filter((s) => s.groupId === groupId), 'custom').map((s) => s.id)
+    const idx = ids.indexOf(songId)
+    const targetIdx = idx + step
+    if (idx < 0 || targetIdx < 0 || targetIdx >= ids.length) return
+    const [moved] = ids.splice(idx, 1)
+    ids.splice(targetIdx, 0, moved)
+    try {
+      await reorderLibraryAction({ songOrderByGroup: { [groupId]: ids } })
+    } catch (e) {
+      notify((e as Error).message || '歌曲排序失败')
+    }
+  }
+
+  async function dropSong(groupId: string, targetSongId: string) {
+    if (!dragSong || dragSong.groupId !== groupId || dragSong.songId === targetSongId) return
+    const ids = sortSongs(db.songs.filter((s) => s.groupId === groupId), 'custom').map((s) => s.id)
+    const from = ids.indexOf(dragSong.songId)
+    const to = ids.indexOf(targetSongId)
+    if (from < 0 || to < 0) return
+    ids.splice(from, 1)
+    ids.splice(to, 0, dragSong.songId)
+    setDragSong(null)
+    setOverKey(null)
+    try {
+      await reorderLibraryAction({ songOrderByGroup: { [groupId]: ids } })
+    } catch (e) {
+      notify((e as Error).message || '歌曲排序失败')
+    }
+  }
+
   return (
     <>
       <div className="shade" aria-hidden="true" onClick={() => collapse(true)} />
@@ -60,80 +187,249 @@ export default function Sidebar({
             <PanelLeftClose />
           </button>
         </header>
-        <button
-          className="primary newSong"
-          onClick={() => openDialog(db.groups.length ? { type: 'import' } : { type: 'group', id: '' })}
-        >
-          <Plus />
-          新建 / 导入歌曲
-        </button>
+        {canEditFull && (isSuperAdmin || db.groups.length > 0) && (
+          <button
+            className="primary newSong"
+            onClick={() => openDialog(db.groups.length ? { type: 'import' } : { type: 'group', id: '' })}
+          >
+            <Plus />
+            新建 / 导入歌曲
+          </button>
+        )}
         <div className="search">
           <SearchIcon />
-          <Search value={q} change={search} placeholder="搜索歌曲或歌词" />
+          <Search
+            value={q}
+            change={(val) => {
+              search(val)
+              if (val.trim()) setReordering(false)
+            }}
+            placeholder="搜索歌曲或歌词"
+          />
+        </div>
+        <div className="sortBar">
+          <ArrowUpDown size={13} />
+          <select
+            aria-label="歌曲排序方式"
+            value={sortMode}
+            onChange={(e) => updateSortMode(e.target.value as SongSortMode)}
+          >
+            <option value="custom">自定义顺序</option>
+            <option value="updated">最近更新</option>
+            <option value="title">歌名 A–Z</option>
+          </select>
+          {showReorderToggle && (
+            <button
+              type="button"
+              className={'sortToggleBtn ' + (isReordering ? 'primary' : 'border')}
+              aria-pressed={isReordering}
+              title={isReordering ? '完成排序' : '调整团体和歌曲顺序'}
+              onClick={() => setReordering((v) => !v)}
+            >
+              {isReordering ? <Check size={12} /> : null}
+              {isReordering ? '完成' : '排序'}
+            </button>
+          )}
         </div>
         <div className="library">
           <header>
             歌曲库
-            <button
-              title="新建团体"
-              className="push"
-              onClick={() => {
-                if (window.innerWidth <= 1050) collapse(true)
-                openGroup('')
-              }}
-            >
-              <FolderPlus />
-            </button>
+            {isSuperAdmin && (
+              <button
+                title="新建团体"
+                className="push"
+                onClick={() => {
+                  if (window.innerWidth <= 1050) collapse(true)
+                  openGroup('')
+                }}
+              >
+                <FolderPlus />
+              </button>
+            )}
           </header>
-          {visibleGroups.map(({ group: g, list }) => {
+          {visibleGroups.map(({ group: g, list }, gIdx) => {
             const hidden = !needle && fold.includes(g.id)
+            const canDragGroup = isReordering && canReorderGroups && db.groups.length > 1
+            const canSortSongs = isReordering && canReorderSongs(g.id) && list.length > 1
+            const canManageThisGroup = canReorderSongs(g.id)
             return (
-              <section key={g.id}>
-                <header>
+              <section
+                key={g.id}
+                className={overKey === 'g:' + g.id ? 'dragOverGroup' : ''}
+                draggable={canDragGroup}
+                onDragStart={(e: DragEvent) => {
+                  if (!canDragGroup || dragSong) return
+                  setDragGroupId(g.id)
+                  e.dataTransfer.effectAllowed = 'move'
+                  e.dataTransfer.setData('text/plain', 'group:' + g.id)
+                }}
+                onDragOver={(e: DragEvent) => {
+                  if (dragGroupId && dragGroupId !== g.id) {
+                    e.preventDefault()
+                    setOverKey('g:' + g.id)
+                  }
+                }}
+                onDragLeave={() => {
+                  if (overKey === 'g:' + g.id) setOverKey(null)
+                }}
+                onDrop={(e: DragEvent) => {
+                  if (dragGroupId && dragGroupId !== g.id) {
+                    e.preventDefault()
+                    void dropGroup(g.id)
+                  }
+                }}
+                onDragEnd={() => {
+                  setDragGroupId(null)
+                  setOverKey(null)
+                }}
+              >
+                <header className="groupHeader">
+                  {canDragGroup && (
+                    <span className="dragHandle" title="拖动调整团体顺序" aria-hidden="true">
+                      <GripVertical size={13} />
+                    </span>
+                  )}
                   <button
                     className="groupName"
+                    title={g.name}
                     onClick={() => setFold(hidden ? fold.filter((f) => f !== g.id) : [...fold, g.id])}
                   >
                     <ChevronDown className={hidden ? 'fold' : ''} />
-                    {g.name}
+                    <span className="groupLabelText">{g.name}</span>
                     <small>{list.length}</small>
                   </button>
-                  <button
-                    className="push"
-                    title="管理团体成员"
-                    onClick={() => {
-                      if (window.innerWidth <= 1050) collapse(true)
-                      openGroup(g.id)
-                    }}
-                  >
-                    <Users />
-                  </button>
-                  <button title="在此团体新建歌曲" onClick={() => openDialog({ type: 'import', id: g.id })}>
-                    <Plus />
-                  </button>
+                  {isReordering ? (
+                    canDragGroup && (
+                      <div className="groupActions">
+                        <button
+                          className="miniOrderBtn"
+                          title="团体上移"
+                          aria-label={`${g.name}上移`}
+                          disabled={gIdx === 0}
+                          onClick={() => void moveGroup(g.id, -1)}
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                        <button
+                          className="miniOrderBtn"
+                          title="团体下移"
+                          aria-label={`${g.name}下移`}
+                          disabled={gIdx === visibleGroups.length - 1}
+                          onClick={() => void moveGroup(g.id, 1)}
+                        >
+                          <ArrowDown size={12} />
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    canManageThisGroup && (
+                      <div className="groupActions">
+                        <button
+                          title="管理团体与 AI 配置"
+                          onClick={() => {
+                            if (window.innerWidth <= 1050) collapse(true)
+                            openGroup(g.id)
+                          }}
+                        >
+                          <Users />
+                        </button>
+                        <button title="在此团体新建歌曲" onClick={() => openDialog({ type: 'import', id: g.id })}>
+                          <Plus />
+                        </button>
+                      </div>
+                    )
+                  )}
                 </header>
                 {!hidden &&
-                  list.map((s) => (
-                    <div className={'songItem flex ' + (s.id === song.id ? 'active' : '')} key={s.id}>
-                      <button onClick={() => choose(s.id)}>
+                  list.map((s, sIdx) => (
+                    <div
+                      className={
+                        'songItem flex ' +
+                        (s.id === song.id ? 'active ' : '') +
+                        (isReordering ? 'reordering ' : '') +
+                        (overKey === 's:' + s.id ? 'dragOverSong' : '')
+                      }
+                      key={s.id}
+                      draggable={canSortSongs}
+                      onDragStart={(e: DragEvent) => {
+                        if (!canSortSongs) return
+                        e.stopPropagation()
+                        setDragSong({ groupId: g.id, songId: s.id })
+                        e.dataTransfer.effectAllowed = 'move'
+                        e.dataTransfer.setData('text/plain', 'song:' + s.id)
+                      }}
+                      onDragOver={(e: DragEvent) => {
+                        if (dragSong && dragSong.groupId === g.id && dragSong.songId !== s.id) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setOverKey('s:' + s.id)
+                        }
+                      }}
+                      onDragLeave={() => {
+                        if (overKey === 's:' + s.id) setOverKey(null)
+                      }}
+                      onDrop={(e: DragEvent) => {
+                        if (dragSong && dragSong.groupId === g.id && dragSong.songId !== s.id) {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          void dropSong(g.id, s.id)
+                        }
+                      }}
+                      onDragEnd={() => {
+                        setDragSong(null)
+                        setOverKey(null)
+                      }}
+                    >
+                      {canSortSongs && (
+                        <span className="dragHandle" title="拖动调整歌曲顺序" aria-hidden="true">
+                          <GripVertical size={12} />
+                        </span>
+                      )}
+                      <button className="songSelectBtn" title={s.title} onClick={() => choose(s.id)}>
                         <Music2 />
                         <span>{s.title}</span>
                       </button>
-                      <button
-                        className="danger"
-                        title="删除歌曲"
-                        onClick={() => {
-                          if (!confirm('删除《' + s.title + '》及其所有批注？此操作无法撤销。')) return
-                          let next = ''
-                          commit((d) => {
-                            d.songs = d.songs.filter((x) => x.id !== s.id)
-                            next = d.songs[0]?.id || ''
-                          })
-                          if (s.id === song.id) choose(next)
-                        }}
-                      >
-                        <Trash2 />
-                      </button>
+                      {isReordering ? (
+                        canSortSongs && (
+                          <div className="songOrderBtns">
+                            <button
+                              className="miniOrderBtn"
+                              title="上移"
+                              aria-label={`${s.title}上移`}
+                              disabled={sIdx === 0}
+                              onClick={() => void moveSong(g.id, s.id, -1)}
+                            >
+                              <ArrowUp size={12} />
+                            </button>
+                            <button
+                              className="miniOrderBtn"
+                              title="下移"
+                              aria-label={`${s.title}下移`}
+                              disabled={sIdx === list.length - 1}
+                              onClick={() => void moveSong(g.id, s.id, 1)}
+                            >
+                              <ArrowDown size={12} />
+                            </button>
+                          </div>
+                        )
+                      ) : (
+                        canManageThisGroup && (
+                          <button
+                            className="danger songDelBtn"
+                            title="删除歌曲"
+                            onClick={async () => {
+                              if (!confirm('删除《' + s.title + '》及其所有批注？此操作无法撤销。')) return
+                              try {
+                                await deleteSongAction(s.id)
+                              } catch (e) {
+                                notify((e as Error).message || '删除歌曲失败')
+                              }
+                            }}
+                          >
+                            <Trash2 />
+                          </button>
+                        )
+                      )}
                     </div>
                   ))}
               </section>
@@ -141,21 +437,38 @@ export default function Sidebar({
           })}
           {needle && visibleCount === 0 && <p className="noHits">没有找到歌曲</p>}
         </div>
-        <footer>
-          <button onClick={() => openDialog({ type: 'dict' })}>
-            <BookOpenText />
-            常用词库<small className="push">{db.customDict.length}</small>
-          </button>
-          <button
-            onClick={() => {
-              if (window.innerWidth <= 1050) collapse(true)
-              openSettings()
-            }}
-          >
-            <Settings2 />
-            设置
-          </button>
-        </footer>
+        {(canEditFull || canManageUsers || canManageSettings) && (
+          <footer>
+            {canEditFull && (
+              <button onClick={() => openDialog({ type: 'dict' })}>
+                <BookOpenText />
+                常用词库<small className="push">{db.customDict.length}</small>
+              </button>
+            )}
+            {canManageUsers && (
+              <button
+                onClick={() => {
+                  if (window.innerWidth <= 1050) collapse(true)
+                  openUsers()
+                }}
+              >
+                <Users />
+                用户管理
+              </button>
+            )}
+            {canManageSettings && (
+              <button
+                onClick={() => {
+                  if (window.innerWidth <= 1050) collapse(true)
+                  openSettings()
+                }}
+              >
+                <Settings2 />
+                设置
+              </button>
+            )}
+          </footer>
+        )}
       </aside>
     </>
   )

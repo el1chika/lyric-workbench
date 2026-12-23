@@ -33,7 +33,9 @@ import {
   renumber,
   retokenize,
   parseTime,
+  now,
 } from '../lib/song'
+import { setActiveAssignVersion, syncActiveVersionFromTokens } from '../lib/assignVersions'
 import { formatLrcTime } from '../lib/kana'
 import { tokenizeLines } from '../lib/api'
 import RubyLine, { defaults, RubySwitch, type RubyMode } from './RubyLine'
@@ -81,7 +83,19 @@ function Inspector({
   hide: () => void
   onMoveLine: (lineId: string, targetSectionId: string, position: 'start' | 'end') => void
 }) {
-  const { song, selected: l, jump, change, stamp, compose, notify } = useStudio()
+  const {
+    song,
+    selected: l,
+    jump,
+    change,
+    stamp,
+    compose,
+    notify,
+    canEditFull,
+    isReviewer,
+    isPreviewVersion,
+    patchReviewerEditsAction,
+  } = useStudio()
   const section = song.sections.find((s) => l && s.lines.includes(l))
   const otherSections = song.sections.filter((s) => s.id !== section?.id)
   const [targetSecId, setTargetSecId] = useState('')
@@ -95,11 +109,11 @@ function Inspector({
   }, [l?.id, section?.id, song.sections])
 
   function patch(p: Partial<LyricLine>, group?: string) {
-    if (l)
-      change((s) => {
-        const row = findLine(s, l.id)
-        if (row) Object.assign(row, p)
-      }, group)
+    if (!l || !canEditFull || isPreviewVersion) return
+    change((s) => {
+      const row = findLine(s, l.id)
+      if (row) Object.assign(row, p)
+    }, group)
   }
   const time = l?.timestamp === undefined ? '' : formatLrcTime(l.timestamp).slice(1, -1)
   return (
@@ -119,9 +133,19 @@ function Inspector({
                 key={time}
                 placeholder="00:00.00"
                 defaultValue={time}
+                disabled={isPreviewVersion && !isReviewer}
                 onBlur={(e) => {
                   try {
-                    if (e.target.value !== time) patch({ timestamp: parseTime(e.target.value) })
+                    if (e.target.value !== time) {
+                      const nextTs = parseTime(e.target.value)
+                      if (isReviewer) {
+                        void patchReviewerEditsAction(song.id, {
+                          lineTimestamps: [{ lineId: l.id, timestamp: nextTs ?? null }],
+                        }).catch((err) => notify((err as Error).message || '保存时间码失败'))
+                      } else {
+                        patch({ timestamp: nextTs })
+                      }
+                    }
                   } catch (err) {
                     e.target.value = time
                     notify((err as Error).message)
@@ -141,62 +165,66 @@ function Inspector({
               </button>
             </div>
           </Field>
-          <Field label="中文对照">
-            <textarea
-              rows={2}
-              value={l.translation || ''}
-              placeholder="输入中文翻译…"
-              onChange={(e) => patch({ translation: e.target.value }, l.id + 'cn')}
-            />
-          </Field>
-          <Field label="移至段落">
-            <div className="moveControl">
-              <select
-                aria-label="目标段落"
-                disabled={otherSections.length === 0}
-                value={targetSecId}
-                onChange={(e) => setTargetSecId(e.target.value)}
-              >
-                {song.sections.map((s) => (
-                  <option key={s.id} value={s.id} disabled={s.id === section.id}>
-                    [{s.code}] {s.label} ({s.lines.length} 行){s.id === section.id ? ' · 当前' : ''}
-                  </option>
-                ))}
-              </select>
-              <div className="flex moveTargetRow">
-                <select
-                  aria-label="插入位置"
-                  className="movePosSelect"
-                  disabled={otherSections.length === 0}
-                  value={movePos}
-                  onChange={(e) => setMovePos(e.target.value as 'end' | 'start')}
-                >
-                  <option value="end">末尾</option>
-                  <option value="start">开头</option>
-                </select>
-                <button
-                  type="button"
-                  className="border"
-                  disabled={!targetSecId || targetSecId === section.id}
-                  onClick={() => onMoveLine(l.id, targetSecId, movePos)}
-                >
-                  <FolderInput />
-                  移动
-                </button>
+          {canEditFull && !isPreviewVersion && (
+            <>
+              <Field label="中文对照">
+                <textarea
+                  rows={2}
+                  value={l.translation || ''}
+                  placeholder="输入中文翻译…"
+                  onChange={(e) => patch({ translation: e.target.value }, l.id + 'cn')}
+                />
+              </Field>
+              <Field label="移至段落">
+                <div className="moveControl">
+                  <select
+                    aria-label="目标段落"
+                    disabled={otherSections.length === 0}
+                    value={targetSecId}
+                    onChange={(e) => setTargetSecId(e.target.value)}
+                  >
+                    {song.sections.map((s) => (
+                      <option key={s.id} value={s.id} disabled={s.id === section.id}>
+                        [{s.code}] {s.label} ({s.lines.length} 行){s.id === section.id ? ' · 当前' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex moveTargetRow">
+                    <select
+                      aria-label="插入位置"
+                      className="movePosSelect"
+                      disabled={otherSections.length === 0}
+                      value={movePos}
+                      onChange={(e) => setMovePos(e.target.value as 'end' | 'start')}
+                    >
+                      <option value="end">末尾</option>
+                      <option value="start">开头</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="border"
+                      disabled={!targetSecId || targetSecId === section.id}
+                      onClick={() => onMoveLine(l.id, targetSecId, movePos)}
+                    >
+                      <FolderInput />
+                      移动
+                    </button>
+                  </div>
+                </div>
+              </Field>
+              <div className="flex wrap">
+                <CheckBox label="行前留白" on={!!l.gapBefore} change={(gapBefore) => patch({ gapBefore })} />
+                <CheckBox label="英文行" on={!!l.isEnglish} change={(isEnglish) => patch({ isEnglish })} />
               </div>
-            </div>
-          </Field>
-          <div className="flex wrap">
-            <CheckBox label="行前留白" on={!!l.gapBefore} change={(gapBefore) => patch({ gapBefore })} />
-            <CheckBox label="英文行" on={!!l.isEnglish} change={(isEnglish) => patch({ isEnglish })} />
-          </div>
-          <div className="flex rowActions">
-            <button className="border" onClick={() => open({ type: 'line', section, line: l })}>
-              <Pencil />
-              编辑行
-            </button>
-            <Reorder section={section} line={l} />
-          </div>
+              <div className="flex rowActions">
+                <button className="border" onClick={() => open({ type: 'line', section, line: l })}>
+                  <Pencil />
+                  编辑行
+                </button>
+                <Reorder section={section} line={l} />
+              </div>
+            </>
+          )}
           <button className="tint" onClick={() => compose({ lineId: l.id })}>
             <MessageSquarePlus />
             添加批注
@@ -206,9 +234,11 @@ function Inspector({
       <header>
         <ListMusic />
         段落导航<small>{song.sections.length}</small>
-        <button title="添加段落" className="push" onClick={() => open({ type: 'section' })}>
-          <Plus />
-        </button>
+        {canEditFull && !isPreviewVersion && (
+          <button title="添加段落" className="push" onClick={() => open({ type: 'section' })}>
+            <Plus />
+          </button>
+        )}
       </header>
       <div className="outline">
         {song.sections.map((s) => (
@@ -234,18 +264,34 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   const {
     db,
     song,
+    rawSong,
     selected,
     select,
     jump,
     change,
     compose,
     playingLine,
+    playAt,
+    audio,
     notify,
     undo,
     canUndo,
     canRedo,
     openGroup,
+    canEditFull,
+    canEditLight,
+    canReview,
+    isReviewer,
+    isReadOnlyMember,
+    isPreviewVersion,
+    viewAssignVersionId,
+    setViewAssignVersionId,
   } = useStudio()
+  const allowFullEdit = canEditFull && !isPreviewVersion
+  const allowTokenClick = (allowFullEdit || isReviewer) && !isReadOnlyMember && !isPreviewVersion
+  const previewVersionName = isPreviewVersion
+    ? rawSong.assignVersions?.find((v) => v.id === viewAssignVersionId)?.name || '预览版本'
+    : ''
   const [brush, setBrush] = useState<string[] | null>(null)
   const [multi, setMulti] = useState(false),
     [word, setWord] = useState(false)
@@ -263,7 +309,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   const prevSongIdRef = useRef(song.id)
   const refreshSeqRef = useRef(0)
   const active = brush?.filter((id) => id === 'ALL' || song.members.some((m) => m.id === id))
-  const painting = brush !== null && (!brush.length || !!active?.length)
+  const painting = allowFullEdit && brush !== null && (!brush.length || !!active?.length)
   const currentLine = editing ? findLine(song, editing.lineId) : undefined
   const currentTokenIndex =
     currentLine && editing ? currentLine.tokens.findIndex((item) => item.id === editing.tokenId) : -1
@@ -352,6 +398,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
       if (!range.length) return
       for (const t of tokens.slice(Math.min(...range), Math.max(...range) + 1))
         t.assign = active?.length ? [...active] : undefined
+      syncActiveVersionFromTokens(s)
     }, groupKey)
     anchor.current = { id, i }
     select(id)
@@ -388,7 +435,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
         if (s.id !== targetSongId) return
         rows.forEach((r, i) => {
           const current = findLine(s, r.id)
-          if (current && textOf(current) === textOf(r)) retokenize(current, parts[i], true)
+          if (current && textOf(current) === textOf(r)) retokenize(current, parts[i], true, s)
         })
       })
       notify('已完成分词和注音')
@@ -403,139 +450,187 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   }
   return (
     <>
-      <div className="brush flex">
-        <div className="segment">
-          {['整行上色', '按词上色'].map((label, i) => (
-            <button
-              key={label}
-              className={+word === i ? 'chosen' : ''}
-              onClick={() => {
-                setWord(!!i)
-                anchor.current = undefined
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <span className="rule" />
-        <button
-          className={!painting ? 'active' : ''}
-          title="编辑词语 (Esc)"
-          onClick={() => {
-            setBrush(null)
-            setMulti(false)
-          }}
-        >
-          <MousePointer2 />
-          编辑
-        </button>
-        {song.members.map((m) => (
+      {allowFullEdit && (
+        <div className="brush flex">
+          <div className="segment">
+            {['整行上色', '按词上色'].map((label, i) => (
+              <button
+                key={label}
+                className={+word === i ? 'chosen' : ''}
+                onClick={() => {
+                  setWord(!!i)
+                  anchor.current = undefined
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <span className="rule" />
           <button
-            className={'swatch ' + (active?.includes(m.id) ? 'picked' : '')}
-            key={m.id}
-            title={m.name} aria-pressed={!!active?.includes(m.id)}
-            style={{ background: m.color }}
+            className={!painting ? 'active' : ''}
+            title="编辑词语 (Esc)"
             onClick={() => {
-              if (!multi) return setBrush([m.id])
-              const ids = active?.filter((k) => k !== 'ALL') || []
-              if (ids.includes(m.id)) return setBrush(ids.length === 1 ? null : ids.filter((k) => k !== m.id))
-              setBrush([...ids, m.id])
+              setBrush(null)
+              setMulti(false)
             }}
           >
-            {m.name}
+            <MousePointer2 />
+            编辑
           </button>
-        ))}
-        <button title="管理成员" onClick={() => openGroup(song.groupId)}>
-          <UserRoundCog />
-        </button>
-        <button
-          title="自由选择多名合唱成员"
-          aria-pressed={multi}
-          className={multi ? 'active' : ''}
-          onClick={() => {
-            const nextMulti = !multi
-            setMulti(nextMulti)
-            const kept = active?.filter((k) => k !== 'ALL') || []
-            setBrush(nextMulti && kept.length ? kept : null)
-          }}
-        >
-          <Users />
-          {multi && active?.length ? `多人 (${active.length})` : '多人'}
-        </button>
-        <button
-          aria-pressed={!!active?.includes('ALL')}
-          className={'all ' + (active?.includes('ALL') ? 'picked' : '')}
-          onClick={() => {
-            setMulti(false)
-            setBrush(['ALL'])
-          }}
-        >
-          ALL
-        </button>
-        <button
-          className={active?.length === 0 ? 'active' : ''}
-          title="橡皮擦"
-          onClick={() => {
-            setMulti(false)
-            setBrush([])
-          }}
-        >
-          <Eraser />
-        </button>
-        <span className="push" />
-        <button title="撤销 Ctrl+Z" disabled={!canUndo} onClick={() => undo()}>
-          <Undo2 />
-        </button>
-        <button title="重做 Ctrl+Y" disabled={!canRedo} onClick={() => undo(true)}>
-          <Redo2 />
-        </button>
-        {!inspect && (
-          <button className="inspectToggle" title="行属性与段落工具" aria-label="歌割与工具" onClick={() => setInspect(true)}>
-            <PanelRight />
-            <span className="inspectToggleLabel">歌割与工具</span>
+          {song.members.map((m) => (
+            <button
+              className={'swatch ' + (active?.includes(m.id) ? 'picked' : '')}
+              key={m.id}
+              title={m.name} aria-pressed={!!active?.includes(m.id)}
+              style={{ background: m.color }}
+              onClick={() => {
+                if (!multi) return setBrush([m.id])
+                const ids = active?.filter((k) => k !== 'ALL') || []
+                if (ids.includes(m.id)) return setBrush(ids.length === 1 ? null : ids.filter((k) => k !== m.id))
+                setBrush([...ids, m.id])
+              }}
+            >
+              {m.name}
+            </button>
+          ))}
+          <button title="管理成员" onClick={() => openGroup(song.groupId)}>
+            <UserRoundCog />
           </button>
-        )}
-      </div>
+          <button
+            title="自由选择多名合唱成员"
+            aria-pressed={multi}
+            className={multi ? 'active' : ''}
+            onClick={() => {
+              const nextMulti = !multi
+              setMulti(nextMulti)
+              const kept = active?.filter((k) => k !== 'ALL') || []
+              setBrush(nextMulti && kept.length ? kept : null)
+            }}
+          >
+            <Users />
+            {multi && active?.length ? `多人 (${active.length})` : '多人'}
+          </button>
+          <button
+            aria-pressed={!!active?.includes('ALL')}
+            className={'all ' + (active?.includes('ALL') ? 'picked' : '')}
+            onClick={() => {
+              setMulti(false)
+              setBrush(['ALL'])
+            }}
+          >
+            ALL
+          </button>
+          <button
+            className={active?.length === 0 ? 'active' : ''}
+            title="橡皮擦"
+            onClick={() => {
+              setMulti(false)
+              setBrush([])
+            }}
+          >
+            <Eraser />
+          </button>
+          <span className="push" />
+          <button title="撤销 Ctrl+Z" disabled={!canUndo} onClick={() => undo()}>
+            <Undo2 />
+          </button>
+          <button title="重做 Ctrl+Y" disabled={!canRedo} onClick={() => undo(true)}>
+            <Redo2 />
+          </button>
+          {!inspect && (
+            <button className="inspectToggle" title="行属性与段落工具" aria-label="歌割与工具" onClick={() => setInspect(true)}>
+              <PanelRight />
+              <span className="inspectToggleLabel">歌割与工具</span>
+            </button>
+          )}
+        </div>
+      )}
+      {isPreviewVersion && (
+        <div className="previewBanner" role="status">
+          <span>当前为预览歌割版本「{previewVersionName}」（只读查看）。</span>
+          <div className="flex wrap">
+            <button type="button" className="border" onClick={() => setViewAssignVersionId(undefined)}>
+              切回默认版本
+            </button>
+            {canEditFull && viewAssignVersionId && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  const vid = viewAssignVersionId
+                  change((s) => {
+                    setActiveAssignVersion(s, vid, true)
+                    s.updatedAt = now()
+                  })
+                  setViewAssignVersionId(undefined)
+                  notify(`已将「${previewVersionName}」设为默认编辑版本`)
+                }}
+              >
+                设为默认版本并编辑
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+      {isReviewer && !isPreviewVersion && (
+        <div className="roleNotice" role="status">
+          审阅轻量修正模式：点击词语可修正读音、罗马音与演唱记号，在右侧或提词视图可打点与添加批注。
+        </div>
+      )}
       <div className="editing">
         <div className={'canvas scroll ' + (painting ? 'painting' : '')}>
           <div className="score">
             <header className="scoreHeading">
-              <h2>歌词编辑</h2>
+              <h2>{isReadOnlyMember ? '歌词浏览' : '歌词编辑'}</h2>
               <small>
                 {song.sections.length} 段 · {linesOf(song).length} 行
               </small>
               <span className="push" />
               <RubySwitch value={rubyMode} change={setRubyMode} />
-              <button className="border" disabled={busy} onClick={refresh}>
-                <Languages />
-                {busy ? '分词中…' : '重新分词/注音'}
-              </button>
-              <button className="border" onClick={() => open({ type: 'structure' })}>
-                <ListTree />
-                AI 整理段落
-              </button>
-              <button className="tint" onClick={() => open({ type: 'ai' })}>
-                <Sparkles />
-                AI 复核读音
-              </button>
+              {allowFullEdit && (
+                <>
+                  <button className="border" disabled={busy} onClick={refresh}>
+                    <Languages />
+                    {busy ? '分词中…' : '重新分词/注音'}
+                  </button>
+                  <button className="border" onClick={() => open({ type: 'structure' })}>
+                    <ListTree />
+                    AI 整理段落
+                  </button>
+                  <button className="tint" onClick={() => open({ type: 'ai' })}>
+                    <Sparkles />
+                    AI 复核读音
+                  </button>
+                </>
+              )}
+              {!allowFullEdit && canEditLight && !inspect && (
+                <button className="inspectToggle border" title="行属性与段落导航" onClick={() => setInspect(true)}>
+                  <PanelRight />
+                  <span>行属性</span>
+                </button>
+              )}
             </header>
-            {multi && !active?.length && <p>选择合唱成员后，在歌词上拖动上色。</p>}
+            {allowFullEdit && multi && !active?.length && <p>选择合唱成员后，在歌词上拖动上色。</p>}
             {song.sections.map((s) => (
               <section className="verse" key={s.id} id={'sec-' + s.id}>
                 <header>
                   <b className="code">{s.code}</b>
                   <strong>{s.label}</strong>
                   <small>第 {s.column || 1} 栏</small>
-                  <button title="编辑段落" onClick={() => open({ type: 'section', section: s })}>
-                    <Pencil />
-                  </button>
-                  <span className="push" />
-                  <Reorder section={s} />
-                  <button onClick={() => open({ type: 'line', section: s })}>
-                    <Plus />
-                    添加行
-                  </button>
+                  {allowFullEdit && (
+                    <>
+                      <button title="编辑段落" onClick={() => open({ type: 'section', section: s })}>
+                        <Pencil />
+                      </button>
+                      <span className="push" />
+                      <Reorder section={s} />
+                      <button onClick={() => open({ type: 'line', section: s })}>
+                        <Plus />
+                        添加行
+                      </button>
+                    </>
+                  )}
                 </header>
                 {s.lines.map((l) => {
                   const count = song.comments.filter((c) => c.lineId === l.id).length
@@ -569,9 +664,11 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                           return
                         }
                         select(l.id)
-                        if (part && !selectedQuote(e.currentTarget)) {
+                        if (allowTokenClick && part && !selectedQuote(e.currentTarget)) {
                           const clickedToken = l.tokens[Number(part.dataset.token)]
                           if (clickedToken) setEditing({ lineId: l.id, tokenId: clickedToken.id })
+                        } else if (isReadOnlyMember && audio.current?.src && l.timestamp !== undefined) {
+                          playAt(l.timestamp)
                         }
                       }}
                     >
@@ -580,136 +677,148 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                         line={l}
                         members={song.members}
                         options={{ ...defaults, rubyMode }}
-                        interactive
+                        interactive={allowTokenClick}
                         tokenLevel={word && painting}
                       />
-                      <div className="lineTools flex">
-                        <button
-                          title="编辑行"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            open({ type: 'line', section: s, line: l })
-                          }}
-                        >
-                          <Pencil />
-                        </button>
-                        <div className="moveMenuWrap" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
-                          <button
-                            title="移至段落"
-                            aria-label="移至段落"
-                            aria-expanded={moveMenuLineId === l.id}
-                            className={moveMenuLineId === l.id ? 'active' : ''}
-                            disabled={song.sections.length <= 1}
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              select(l.id)
-                              setMoveMenuLineId((cur) => (cur === l.id ? null : l.id))
-                            }}
-                          >
-                            <FolderInput />
-                          </button>
-                          {moveMenuLineId === l.id && (
-                            <div className="movePopover" role="menu" aria-label="移至段落">
-                              <div className="movePopHead flex">
-                                <span>移至段落</span>
-                                <div className="segment movePosToggle">
-                                  <button
-                                    type="button"
-                                    className={menuPos === 'end' ? 'chosen' : ''}
-                                    onClick={() => setMenuPos('end')}
-                                  >
-                                    末尾
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className={menuPos === 'start' ? 'chosen' : ''}
-                                    onClick={() => setMenuPos('start')}
-                                  >
-                                    开头
-                                  </button>
-                                </div>
+                      {(allowFullEdit || canReview) && (
+                        <div className="lineTools flex">
+                          {allowFullEdit && (
+                            <>
+                              <button
+                                title="编辑行"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  open({ type: 'line', section: s, line: l })
+                                }}
+                              >
+                                <Pencil />
+                              </button>
+                              <div className="moveMenuWrap" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+                                <button
+                                  title="移至段落"
+                                  aria-label="移至段落"
+                                  aria-expanded={moveMenuLineId === l.id}
+                                  className={moveMenuLineId === l.id ? 'active' : ''}
+                                  disabled={song.sections.length <= 1}
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    select(l.id)
+                                    setMoveMenuLineId((cur) => (cur === l.id ? null : l.id))
+                                  }}
+                                >
+                                  <FolderInput />
+                                </button>
+                                {moveMenuLineId === l.id && (
+                                  <div className="movePopover" role="menu" aria-label="移至段落">
+                                    <div className="movePopHead flex">
+                                      <span>移至段落</span>
+                                      <div className="segment movePosToggle">
+                                        <button
+                                          type="button"
+                                          className={menuPos === 'end' ? 'chosen' : ''}
+                                          onClick={() => setMenuPos('end')}
+                                        >
+                                          末尾
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={menuPos === 'start' ? 'chosen' : ''}
+                                          onClick={() => setMenuPos('start')}
+                                        >
+                                          开头
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div className="movePopList">
+                                      {song.sections.map((targetSec) => {
+                                        const isCurrent = targetSec.id === s.id
+                                        return (
+                                          <button
+                                            type="button"
+                                            role="menuitem"
+                                            key={targetSec.id}
+                                            disabled={isCurrent}
+                                            onClick={() => handleMoveLine(l.id, targetSec.id, menuPos)}
+                                          >
+                                            <b>{targetSec.code}</b>
+                                            <span className="moveSecLabel">{targetSec.label}</span>
+                                            <small className="push">
+                                              {isCurrent ? '当前' : `${targetSec.lines.length} 行`}
+                                            </small>
+                                          </button>
+                                        )
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
                               </div>
-                              <div className="movePopList">
-                                {song.sections.map((targetSec) => {
-                                  const isCurrent = targetSec.id === s.id
-                                  return (
-                                    <button
-                                      type="button"
-                                      role="menuitem"
-                                      key={targetSec.id}
-                                      disabled={isCurrent}
-                                      onClick={() => handleMoveLine(l.id, targetSec.id, menuPos)}
-                                    >
-                                      <b>{targetSec.code}</b>
-                                      <span className="moveSecLabel">{targetSec.label}</span>
-                                      <small className="push">
-                                        {isCurrent ? '当前' : `${targetSec.lines.length} 行`}
-                                      </small>
-                                    </button>
-                                  )
-                                })}
-                              </div>
-                            </div>
+                            </>
+                          )}
+                          {canReview && (
+                            <button
+                              title="添加批注"
+                              className={count ? 'noted' : ''}
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                compose({
+                                  lineId: l.id,
+                                  quote: selectedQuote(e.currentTarget.closest('.lyricRow')),
+                                })
+                              }}
+                            >
+                              <MessageSquarePlus />
+                              {count || ''}
+                            </button>
+                          )}
+                          {allowFullEdit && (
+                            <button
+                              className="danger"
+                              title={'删除 ' + l.code}
+                              aria-label={'删除 ' + l.code}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                const warn = count
+                                  ? '删除 ' + l.code + '？（该行有 ' + count + ' 条批注，可用 Ctrl+Z 撤销）'
+                                  : '删除 ' + l.code + '？'
+                                if (!confirm(warn)) return
+                                change((draft) => {
+                                  const sec = draft.sections.find((x) => x.id === s.id)
+                                  if (!sec) return
+                                  const idx = sec.lines.findIndex((x) => x.id === l.id)
+                                  if (idx >= 0) sec.lines.splice(idx, 1)
+                                  renumber(draft)
+                                })
+                                if (editing?.lineId === l.id) setEditing(undefined)
+                                notify('已删除 ' + l.code + '（可 Ctrl+Z 撤销）')
+                              }}
+                            >
+                              <Trash2 />
+                            </button>
                           )}
                         </div>
-                        <button
-                          title="添加批注"
-                          className={count ? 'noted' : ''}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            compose({
-                              lineId: l.id,
-                              quote: selectedQuote(e.currentTarget.closest('.lyricRow')),
-                            })
-                          }}
-                        >
-                          <MessageSquarePlus />
-                          {count || ''}
-                        </button>
-                        <button
-                          className="danger"
-                          title={'删除 ' + l.code}
-                          aria-label={'删除 ' + l.code}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            const warn = count
-                              ? '删除 ' + l.code + '？（该行有 ' + count + ' 条批注，可用 Ctrl+Z 撤销）'
-                              : '删除 ' + l.code + '？'
-                            if (!confirm(warn)) return
-                            change((draft) => {
-                              const sec = draft.sections.find((x) => x.id === s.id)
-                              if (!sec) return
-                              const idx = sec.lines.findIndex((x) => x.id === l.id)
-                              if (idx >= 0) sec.lines.splice(idx, 1)
-                              renumber(draft)
-                            })
-                            if (editing?.lineId === l.id) setEditing(undefined)
-                            notify('已删除 ' + l.code + '（可 Ctrl+Z 撤销）')
-                          }}
-                        >
-                          <Trash2 />
-                        </button>
-                      </div>
+                      )}
                     </div>
                   )
                 })}
               </section>
             ))}
-            <button className="addSection" onClick={() => open({ type: 'section' })}>
-              <Plus />
-              添加段落
-            </button>
+            {allowFullEdit && (
+              <button className="addSection" onClick={() => open({ type: 'section' })}>
+                <Plus />
+                添加段落
+              </button>
+            )}
           </div>
         </div>
-        {inspect && (
+        {inspect && canEditLight && (
           <>
             <div className="inspectorShade" aria-hidden="true" onClick={() => setInspect(false)} />
             <Inspector open={open} hide={() => setInspect(false)} onMoveLine={handleMoveLine} />
           </>
         )}
       </div>
-      {currentLine && currentToken && (
+      {allowTokenClick && currentLine && currentToken && (
         <TokenPopover
           key={`${currentLine.id}:${currentToken.id}`}
           line={currentLine}

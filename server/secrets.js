@@ -63,7 +63,7 @@ function renameWithRetry(temp, target) {
   }
 }
 
-function writeAtomic(target, data) {
+export function writeAtomic(target, data) {
   const temp = target + '.' + crypto.randomUUID() + '.tmp'
   try {
     fs.writeFileSync(temp, data, { flag: 'wx', mode: 0o600, flush: true })
@@ -82,11 +82,13 @@ function isBase64(value) {
   return typeof value === 'string' && value.length > 0 && BASE64_RE.test(value)
 }
 
-function aadFor(version, endpoint) {
-  return Buffer.from(`${version}:${endpoint}`, 'utf8')
+function aadFor(version, endpoint, scope) {
+  return Buffer.from(version === 1 ? `1:${endpoint}` : `2:${scope}:${endpoint}`, 'utf8')
 }
 
-export function createSecretStore(root, { allowDpapi = process.platform === 'win32' } = {}) {
+const validScope = (scope) => typeof scope === 'string' && (scope === 'global' || (scope.startsWith('group:') && scope.length > 6))
+
+export function createSecretStore(root, { allowDpapi = process.platform === 'win32', scoped = false } = {}) {
   const secretFile = path.join(root, SECRET_FILE_NAME)
   const keyFile = path.join(root, KEY_FILE_NAME)
 
@@ -121,13 +123,23 @@ export function createSecretStore(root, { allowDpapi = process.platform === 'win
     }
   }
 
-  function readSecret() {
-    if (!hasSecretFile()) return { ...EMPTY_SECRET }
+  function readEnvelope() {
     try {
-      const parsed = JSON.parse(fs.readFileSync(secretFile, 'utf8'))
+      const envelope = JSON.parse(fs.readFileSync(secretFile, 'utf8'))
+      return isPlainRecord(envelope) ? envelope : null
+    } catch { return null }
+  }
+
+  function listScopes() {
+    const envelope = readEnvelope()
+    if (envelope?.version === 1) return ['global']
+    return envelope?.version === 2 && isPlainRecord(envelope.scopes) ? Object.keys(envelope.scopes).filter(validScope) : []
+  }
+
+  function decrypt(parsed, version, scope) {
+    try {
       if (
         !isPlainRecord(parsed) ||
-        parsed.version !== SECRET_VERSION ||
         typeof parsed.endpoint !== 'string' ||
         !isBase64(parsed.data) ||
         parsed.data.length > MAX_DPAPI_PAYLOAD
@@ -142,7 +154,8 @@ export function createSecretStore(root, { allowDpapi = process.platform === 'win
         const inner = JSON.parse(Buffer.from(rawB64, 'base64').toString('utf8'))
         if (
           !isPlainRecord(inner) ||
-          inner.v !== SECRET_VERSION ||
+          inner.v !== version ||
+          (version === 2 && inner.scope !== scope) ||
           inner.endpoint !== parsed.endpoint ||
           typeof inner.apiKey !== 'string'
         ) {
@@ -161,7 +174,7 @@ export function createSecretStore(root, { allowDpapi = process.platform === 'win
         const ciphertext = Buffer.from(parsed.data, 'base64')
         if (iv.length !== 12 || tag.length !== 16 || !ciphertext.length) return { ...EMPTY_SECRET }
         const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv)
-        decipher.setAAD(aadFor(parsed.version, parsed.endpoint))
+        decipher.setAAD(aadFor(version, parsed.endpoint, scope))
         decipher.setAuthTag(tag)
         const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8').trim()
         return plain ? { apiKey: plain, apiKeyEndpoint: parsed.endpoint, cipher: 'aes-256-gcm' } : { ...EMPTY_SECRET }
@@ -173,53 +186,89 @@ export function createSecretStore(root, { allowDpapi = process.platform === 'win
     }
   }
 
-  function writeSecret(apiKey, endpoint = '') {
-    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : ''
-    const cleanEndpoint = typeof endpoint === 'string' ? endpoint.trim() : ''
-    if (!cleanKey) throw new Error('API Key 不能为空')
+  function readSecret(scope = 'global') {
+    if (!validScope(scope)) return { ...EMPTY_SECRET }
+    const envelope = readEnvelope()
+    if (envelope?.version === 1 && scope === 'global') return decrypt(envelope, 1, scope)
+    if (envelope?.version === 2 && isPlainRecord(envelope.scopes) && Object.hasOwn(envelope.scopes, scope)) {
+      return decrypt(envelope.scopes[scope], 2, scope)
+    }
+    return { ...EMPTY_SECRET }
+  }
 
+  function encrypt(cleanKey, cleanEndpoint, version, scope) {
     if (allowDpapi) {
       const payload = Buffer.from(
-        JSON.stringify({ v: SECRET_VERSION, endpoint: cleanEndpoint, apiKey: cleanKey }),
+        JSON.stringify({ v: version, ...(version === 2 ? { scope } : {}), endpoint: cleanEndpoint, apiKey: cleanKey }),
         'utf8'
       ).toString('base64')
       const protectedB64 = runDpapi(DPAPI_PROTECT_SCRIPT, payload)
       if (protectedB64) {
-        const envelope = {
-          version: SECRET_VERSION,
-          cipher: 'dpapi',
-          endpoint: cleanEndpoint,
-          data: protectedB64,
-        }
-        writeAtomic(secretFile, JSON.stringify(envelope, null, 2))
-        fs.rmSync(keyFile, { force: true })
-        return { apiKey: cleanKey, apiKeyEndpoint: cleanEndpoint, cipher: 'dpapi' }
+        return { cipher: 'dpapi', endpoint: cleanEndpoint, data: protectedB64 }
       }
     }
 
     const key = ensureKeyFile()
     const iv = crypto.randomBytes(12)
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv)
-    cipher.setAAD(aadFor(SECRET_VERSION, cleanEndpoint))
+    cipher.setAAD(aadFor(version, cleanEndpoint, scope))
     const encrypted = Buffer.concat([cipher.update(cleanKey, 'utf8'), cipher.final()])
     const tag = cipher.getAuthTag()
-    const envelope = {
-      version: SECRET_VERSION,
+    return {
       cipher: 'aes-256-gcm',
       endpoint: cleanEndpoint,
       iv: iv.toString('base64'),
       tag: tag.toString('base64'),
       data: encrypted.toString('base64'),
     }
-    writeAtomic(secretFile, JSON.stringify(envelope, null, 2))
-    return { apiKey: cleanKey, apiKeyEndpoint: cleanEndpoint, cipher: 'aes-256-gcm' }
   }
 
-  function clearSecret() {
+  function writeEnvelope(envelope) {
+    writeAtomic(secretFile, JSON.stringify(envelope, null, 2))
+    const needsKey = envelope.version === 1 ? envelope.cipher === 'aes-256-gcm' :
+      Object.values(envelope.scopes).some((entry) => entry?.cipher === 'aes-256-gcm')
+    if (!needsKey) fs.rmSync(keyFile, { force: true })
+  }
+
+  function writeSecret(apiKey, endpoint = '', scope = 'global') {
+    const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : ''
+    const cleanEndpoint = typeof endpoint === 'string' ? endpoint.trim() : ''
+    if (!cleanKey || !validScope(scope)) throw new Error('Invalid API key or scope')
+    const previous = readEnvelope()
+    // Preserve the original desktop format until a scoped write is needed.
+    const version = scoped || scope !== 'global' || previous?.version === 2 ? 2 : SECRET_VERSION
+    const entry = encrypt(cleanKey, cleanEndpoint, version, scope)
+    if (version === 1) {
+      writeEnvelope({ version, ...entry })
+    } else {
+      const scopes = previous?.version === 2 && isPlainRecord(previous.scopes) ? { ...previous.scopes } : {}
+      if (scope !== 'global' && previous?.version === 1) {
+        const legacy = decrypt(previous, 1, 'global')
+        if (legacy.apiKey) scopes.global = encrypt(legacy.apiKey, legacy.apiKeyEndpoint, 2, 'global')
+      }
+      scopes[scope] = entry
+      writeEnvelope({ version, scopes })
+    }
+    return { apiKey: cleanKey, apiKeyEndpoint: cleanEndpoint, cipher: entry.cipher }
+  }
+
+  function clearSecret(scope = 'global') {
+    if (!validScope(scope)) throw new Error('Invalid API key scope')
+    const previous = readEnvelope()
+    if (previous?.version === 2 && isPlainRecord(previous.scopes)) {
+      const scopes = { ...previous.scopes }
+      delete scopes[scope]
+      if (Object.keys(scopes).length) {
+        writeEnvelope({ version: 2, scopes })
+        return { ...EMPTY_SECRET }
+      }
+    } else if (scope !== 'global') {
+      return { ...EMPTY_SECRET }
+    }
     fs.rmSync(secretFile, { force: true })
     fs.rmSync(keyFile, { force: true })
     return { ...EMPTY_SECRET }
   }
 
-  return { hasSecretFile, readSecret, writeSecret, clearSecret }
+  return { hasSecretFile, listScopes, readSecret, writeSecret, clearSecret }
 }

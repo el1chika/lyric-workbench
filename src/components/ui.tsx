@@ -11,12 +11,23 @@ import {
 } from 'react'
 import { X, Check } from 'lucide-react'
 import { formatLrcTime } from '../lib/kana'
-import type { LyricLine, Song, WorkbenchDB, WorkspaceMode, ReviewComment } from '../types'
+import type {
+  AudioTrack,
+  AuthUser,
+  GroupPreset,
+  LyricLine,
+  ReviewComment,
+  Song,
+  VocalMark,
+  WorkbenchDB,
+  WorkspaceMode,
+} from '../types'
 
 export type CommentDraft = { lineId: string; quote?: string; edit?: ReviewComment }
 export interface Workspace {
   db: WorkbenchDB
   song: Song
+  rawSong: Song
   shared: boolean
   mode: WorkspaceMode
   selected?: LyricLine
@@ -35,11 +46,52 @@ export interface Workspace {
   commit: (fn: (db: WorkbenchDB) => void) => void
   openSettings: () => void
   openGroup: (id: string) => void
+  openVersions: () => void
+  openAudioTracks: () => void
+  openUsers: () => void
+  openPassword: () => void
   apiKey: string
   undo: (redo?: boolean) => void
   clearHistory: () => void
   canUndo: boolean
   canRedo: boolean
+  // Auth & RBAC capabilities
+  authMode: 'local' | 'users'
+  currentUser: AuthUser | null
+  isSuperAdmin: boolean
+  isGroupAdmin: boolean
+  isReviewer: boolean
+  isReadOnlyMember: boolean
+  canEditFull: boolean
+  canEditLight: boolean
+  canReview: boolean
+  canManageAudio: boolean
+  canManageUsers: boolean
+  canReorderGroups: boolean
+  canReorderSongs: (groupId: string) => boolean
+  canManageSettings: boolean
+  logout: () => Promise<void>
+  // Multi-version vocal assignment view
+  viewAssignVersionId?: string
+  setViewAssignVersionId: (id?: string) => void
+  isPreviewVersion: boolean
+  // Scoped API actions
+  saveCommentAction: (songId: string, comment: ReviewComment) => Promise<ReviewComment>
+  updateCommentAction: (songId: string, commentId: string, patch: Partial<ReviewComment>) => Promise<ReviewComment | undefined>
+  deleteCommentAction: (songId: string, commentId: string) => Promise<void>
+  patchReviewerEditsAction: (
+    songId: string,
+    payload: {
+      tokenEdits?: Array<{ lineId: string; tokenId: string; reading?: string; romaji?: string; marks?: VocalMark[] }>
+      lineTimestamps?: Array<{ lineId: string; timestamp: number | null }>
+    }
+  ) => Promise<void>
+  saveGroupAction: (group: GroupPreset, isNew: boolean, syncSongs?: boolean) => Promise<void>
+  deleteGroupAction: (groupId: string) => Promise<void>
+  deleteSongAction: (songId: string) => Promise<string>
+  reorderLibraryAction: (payload: { groupIds?: string[]; songOrderByGroup?: Record<string, string[]> }) => Promise<void>
+  applyAudioTracks: (songId: string, audioTracks: AudioTrack[], rev?: number) => void
+  applyGroupLlmStatus: (groupId: string, llm: GroupPreset['llm']) => void
 }
 export const Studio = createContext<Workspace>(null!)
 export const useStudio = () => useContext(Studio)

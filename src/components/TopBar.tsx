@@ -9,12 +9,20 @@ import {
   NotebookPen,
   FileText,
   MessageSquareText,
+  Layers,
+  AudioLines,
+  UserRound,
+  KeyRound,
+  Users,
+  LogOut,
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { copyText, Modal, useStudio } from './ui'
 import type { WorkspaceMode } from '../types'
 import type { OpenDialog } from './Modals'
 import { shareUrl, updateShare } from '../lib/api'
+import { ensureAssignVersions } from '../lib/assignVersions'
+import { now, uid } from '../lib/song'
 
 const tabs = [
   ['edit', '编辑·歌割', NotebookPen],
@@ -22,6 +30,14 @@ const tabs = [
   ['review', '后期批阅', MessageSquareText],
   ['sheet', '排版·导出', FileText],
 ] as const
+
+const ROLE_LABELS = {
+  super_admin: '超管',
+  group_admin: '团管',
+  reviewer: '审阅',
+  member: '成员',
+} as const
+
 export default function TopBar({
   mode,
   setMode,
@@ -39,11 +55,32 @@ export default function TopBar({
   status: string
   flush: () => Promise<boolean>
 }) {
-  const { song, db, commit } = useStudio()
+  const {
+    song,
+    rawSong,
+    db,
+    commit,
+    change,
+    authMode,
+    currentUser,
+    canEditFull,
+    canManageAudio,
+    canManageUsers,
+    viewAssignVersionId,
+    setViewAssignVersionId,
+    openVersions,
+    openAudioTracks,
+    openUsers,
+    openPassword,
+    logout,
+    notify,
+  } = useStudio()
   const [sharing, setSharing] = useState<string>()
   const [token, setToken] = useState<string | null>()
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [userMenuOpen, setUserMenuOpen] = useState(false)
+  const userMenuRef = useRef<HTMLDivElement>(null)
   const shareReqRef = useRef(0)
   const songIdRef = useRef(song.id)
   useLayoutEffect(() => {
@@ -58,13 +95,40 @@ export default function TopBar({
       shareReqRef.current++
     }
   }, [song.id])
+  useEffect(() => {
+    if (!userMenuOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (!userMenuRef.current?.contains(e.target as Node)) setUserMenuOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setUserMenuOpen(false)
+    }
+    window.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [userMenuOpen])
+
   const group = db.groups.find((g) => g.id === song.groupId)
+  const versions = rawSong.assignVersions || []
+  const activeVersionId =
+    viewAssignVersionId && versions.some((v) => v.id === viewAssignVersionId)
+      ? viewAssignVersionId
+      : rawSong.activeAssignVersionId || versions[0]?.id || ''
+  const activeVersion = versions.find((v) => v.id === activeVersionId)
+  const activeVersionLabel = activeVersion
+    ? `${activeVersion.name}${activeVersion.id === rawSong.activeAssignVersionId ? '（默认）' : ''}`
+    : '默认版本'
+  const audioCount = rawSong.audioTracks?.length || 0
+
   async function share(action: 'status' | 'create' | 'copy' | 'regenerate' | 'revoke') {
-    if (busy) return
+    if (busy || !canEditFull) return
     if (action === 'regenerate' && !window.confirm('重新生成分享链接？旧链接将立即失效。')) return
     if (action === 'revoke' && !window.confirm('关闭分享？旧链接将立即失效，已有批阅会保留。')) return
     const targetSongId = song.id
-    const previousToken = song.shareToken
+    const previousToken = rawSong.shareToken
     const expectedToken = action === 'status' ? undefined : token
     const reqId = ++shareReqRef.current
     const isCurrent = () => reqId === shareReqRef.current && songIdRef.current === targetSongId
@@ -106,6 +170,35 @@ export default function TopBar({
       if (reqId === shareReqRef.current) setBusy(false)
     }
   }
+
+  function handleVersionChange(val: string) {
+    if (val === '__manage__') {
+      if (canEditFull && versions.length === 0) {
+        change((s) => {
+          ensureAssignVersions(s, uid)
+          s.updatedAt = now()
+        })
+      }
+      openVersions()
+      return
+    }
+    if (!val) {
+      setViewAssignVersionId(undefined)
+      return
+    }
+    if (val === rawSong.activeAssignVersionId) {
+      setViewAssignVersionId(undefined)
+    } else {
+      setViewAssignVersionId(val)
+      const target = versions.find((v) => v.id === val)
+      if (target) notify(`已切换预览歌割版本：${target.name}`)
+    }
+  }
+
+  const metaLine = [group?.name, song.bpm && song.bpm + ' BPM', song.musicalKey, song.version]
+    .filter(Boolean)
+    .join(' · ')
+
   return (
     <div className="top">
       {collapsed && mode !== 'booth' && (
@@ -113,15 +206,44 @@ export default function TopBar({
           <PanelLeftOpen />
         </button>
       )}
-      <button className="identity" onClick={() => open({ type: 'meta' })}>
-        <strong>{song.title}</strong>
-        <span>
-          {[group?.name, song.bpm && song.bpm + ' BPM', song.musicalKey, song.version]
-            .filter(Boolean)
-            .join(' · ')}{' '}
-          <ChevronDown />
-        </span>
-      </button>
+      <div className="identityGroup">
+        {canEditFull ? (
+          <button className="identity" onClick={() => open({ type: 'meta' })}>
+            <strong>{song.title}</strong>
+            <span>
+              {metaLine} <ChevronDown />
+            </span>
+          </button>
+        ) : (
+          <div className="identity staticIdentity">
+            <strong>{song.title}</strong>
+            <span>{metaLine}</span>
+          </div>
+        )}
+        {(versions.length > 0 || canEditFull) && (
+          <label className="versionPill" title={`歌割版本：${activeVersionLabel}`}>
+            <Layers size={13} />
+            <select
+              aria-label="歌割版本"
+              title={activeVersionLabel}
+              value={activeVersionId}
+              onChange={(e) => handleVersionChange(e.target.value)}
+            >
+              {versions.length === 0 ? (
+                <option value="">默认版本</option>
+              ) : (
+                versions.map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name}
+                    {v.id === rawSong.activeAssignVersionId ? '（默认）' : ''}
+                  </option>
+                ))
+              )}
+              {canEditFull && <option value="__manage__">管理歌割版本…</option>}
+            </select>
+          </label>
+        )}
+      </div>
       <nav>
         {tabs.map(([key, label, Icon]) => (
           <button className={mode === key ? 'current' : ''} key={key} onClick={() => setMode(key)}>
@@ -131,18 +253,88 @@ export default function TopBar({
         ))}
       </nav>
       <div className="flex tools">
-        <button title={status} className="save" onClick={() => void flush()}>
-          {status.includes('重试') ? <CloudOff /> : <CloudCheck />}
-          <span>{status}</span>
-        </button>
-        <button title="管理分享链接" className="border" disabled={busy} onClick={() => share('status')}>
-          <Link2 />
-          <span>分享</span>
-        </button>
+        {canEditFull && (
+          <button title={status} className="save" onClick={() => void flush()}>
+            {status.includes('重试') ? <CloudOff /> : <CloudCheck />}
+            <span>{status}</span>
+          </button>
+        )}
+        {canManageAudio && (
+          <button title="管理服务器音轨 Demo" className="border" onClick={openAudioTracks}>
+            <AudioLines />
+            <span>音轨{audioCount > 0 ? ` (${audioCount})` : ''}</span>
+          </button>
+        )}
+        {canEditFull && (
+          <button title="管理分享链接" className="border" disabled={busy} onClick={() => share('status')}>
+            <Link2 />
+            <span>分享</span>
+          </button>
+        )}
         <button title="导出" className="primary" onClick={() => setMode('sheet')}>
           <Download />
           <span>导出</span>
         </button>
+        {authMode === 'users' && currentUser && (
+          <div className="userMenuWrap" ref={userMenuRef}>
+            <button
+              type="button"
+              className="border userBadgeBtn"
+              aria-expanded={userMenuOpen}
+              aria-haspopup="menu"
+              title={`${currentUser.displayName}（${ROLE_LABELS[currentUser.role]}）`}
+              onClick={() => setUserMenuOpen((v) => !v)}
+            >
+              <UserRound size={15} />
+              <span className="userDisplay">{currentUser.displayName}</span>
+              <b className={'roleChip role-' + currentUser.role}>{ROLE_LABELS[currentUser.role]}</b>
+            </button>
+            {userMenuOpen && (
+              <div className="userMenu" role="menu">
+                <div className="userMenuHead">
+                  <strong>{currentUser.displayName}</strong>
+                  <small>@{currentUser.username}</small>
+                </div>
+                {canManageUsers && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setUserMenuOpen(false)
+                      openUsers()
+                    }}
+                  >
+                    <Users size={15} />
+                    用户管理
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setUserMenuOpen(false)
+                    openPassword()
+                  }}
+                >
+                  <KeyRound size={15} />
+                  修改密码
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="danger"
+                  onClick={() => {
+                    setUserMenuOpen(false)
+                    void logout()
+                  }}
+                >
+                  <LogOut size={15} />
+                  退出登录
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
       {sharing === song.id && (
         <Modal
@@ -157,7 +349,7 @@ export default function TopBar({
         >
           <strong>{song.title}</strong>
           {token !== undefined && (
-            <span>{token ? '分享已开启' : '分享已关闭'} · 拿到有效链接的人可以查看歌词并提交批阅。</span>
+            <span>{token ? '分享已开启' : '分享已关闭'} · 拿到有效链接的人可以查看歌词并提交批阅（不包含定向私密意见与服务器音频）。</span>
           )}
           {token && (
             <input aria-label="分享链接" readOnly value={shareUrl(token)} onFocus={(e) => e.target.select()} />

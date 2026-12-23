@@ -352,18 +352,31 @@ main,
   margin-bottom: 12px;
 }
 .library section header {
-  gap: 1px;
+  gap: 2px;
   margin-bottom: 4px;
+  min-width: 0;
 }
 .library .groupName {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 4px;
+  padding: 5px 2px;
   font-weight: 650;
   color: var(--ink);
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
   text-align: left;
 }
+.groupLabelText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .groupName small {
-  margin-left: 3px;
+  margin-left: 2px;
+  flex: none;
 }
 .fold {
   transform: rotate(-90deg);
@@ -391,11 +404,13 @@ main,
   white-space: nowrap;
 }
 .songItem .danger {
-  opacity: 0;
+  display: none;
+  flex: none;
+  padding: 5px;
 }
 .songItem:hover .danger,
 .songItem:focus-within .danger {
-  opacity: 1;
+  display: inline-flex;
 }
 .library section ~ .noHits {
   display: none;
@@ -1571,7 +1586,24 @@ body.booth-dark {
 }
 .cue .jp {
   font-size: 1em;
-  line-height: 2.12;
+  line-height: 2.24;
+}
+.cue .painted {
+  padding: 0.04em 0.09em 0.06em;
+  border-radius: 0.18em;
+}
+.cue .unison {
+  padding: 0.04em 0.12em 0.06em;
+}
+body.booth-dark .cue rt,
+body.booth-dark .cue .painted rt,
+body.booth-dark .cue .unison rt {
+  color: #eef2ff;
+  font-weight: 500;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
+}
+body.booth-dark .cue .mark {
+  color: #ff8fb1;
 }
 .cue .cn {
   font-size: 0.55em;
@@ -1924,6 +1956,7 @@ body.booth-dark {
   .lineTools > .moveMenuWrap > button:not(.active),
   .songItem .danger {
     opacity: 1;
+    display: inline-flex;
   }
 }
 @media (pointer: coarse) {
@@ -2595,5 +2628,508 @@ body.booth-dark {
   }
   .inlineNotesPane {
     padding-left: 0;
+  }
+}
+
+/* Multi-user auth, scoped permissions, versions, audio tracks & custom sorting */
+.loginPage {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--canvas);
+}
+.loginCard {
+  width: min(390px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+  padding: 28px 24px;
+  border-radius: 16px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  box-shadow: 0 18px 48px #141c3818;
+}
+.loginBrand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+.loginBrand small {
+  display: block;
+}
+.loginSubmit {
+  min-height: 42px;
+  font-size: 14px;
+  margin-top: 4px;
+}
+.identityGroup {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 34%;
+  padding: 4px 0;
+}
+.identityGroup .identity {
+  max-width: 100%;
+  flex: 0 1 auto;
+  padding: 1px 4px;
+  gap: 1px;
+}
+.identityGroup .identity strong {
+  font-size: 18px;
+  line-height: 1.25;
+}
+.staticIdentity {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  gap: 1px;
+  padding: 1px 4px;
+}
+.versionPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 2px 1px 7px;
+  margin-left: 3px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--side);
+  color: var(--text);
+  font-size: 11.5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 245px;
+}
+.versionPill svg {
+  flex: none;
+}
+.versionPill select {
+  border: none;
+  background: transparent;
+  padding: 2px 18px 2px 2px;
+  font-size: 11.5px;
+  font-weight: 560;
+  width: auto;
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.versionPill select:focus {
+  box-shadow: none;
+}
+.userMenuWrap {
+  position: relative;
+}
+.userBadgeBtn {
+  gap: 6px;
+  padding: 5px 8px;
+}
+.userDisplay {
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.roleChip {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.role-super_admin {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+.role-group_admin {
+  background: #e0f2fe;
+  color: #075985;
+}
+.role-reviewer {
+  background: #fef3c7;
+  color: #92400e;
+}
+.role-member {
+  background: #e6f7ef;
+  color: #1c6b4d;
+}
+.userMenu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  width: 196px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px #141c3824;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.userMenuHead {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 3px;
+}
+.userMenu button {
+  justify-content: flex-start;
+  width: 100%;
+  padding: 8px;
+}
+.sortBar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: -12px 0 14px;
+  padding: 0 2px;
+  color: var(--muted);
+}
+.sortBar select {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 6px;
+  font-size: 12px;
+}
+.sortToggleBtn {
+  flex: none;
+  padding: 5px 8px;
+  font-size: 12px;
+  gap: 3px;
+}
+.groupHeader {
+  gap: 2px;
+}
+.groupActions {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+.groupActions button {
+  padding: 4px;
+  width: 24px;
+  height: 24px;
+}
+.groupActions button svg {
+  width: 14px;
+  height: 14px;
+}
+.dragHandle {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  cursor: grab;
+  flex: none;
+  opacity: 0.7;
+}
+.dragHandle:hover {
+  opacity: 1;
+}
+.miniOrderBtn {
+  padding: 3px !important;
+  width: 22px;
+  height: 22px;
+  color: var(--muted);
+}
+.songOrderBtns {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+.songItem .songSelectBtn {
+  flex: 1;
+  justify-content: flex-start;
+  min-width: 0;
+  gap: 7px;
+  padding: 9px 4px 9px 8px;
+  font-weight: 600;
+}
+.songItem.reordering .songSelectBtn {
+  padding-left: 3px;
+}
+.songItem .songSelectBtn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.songItem .songDelBtn svg {
+  width: 14px;
+  height: 14px;
+}
+.dragOverGroup {
+  outline: 2px dashed var(--accent);
+  border-radius: 8px;
+}
+.dragOverSong {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.previewBanner,
+.roleNotice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 18px;
+  font-size: 12.5px;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+}
+.previewBanner {
+  background: #fff7eb;
+  border-color: #f3d29b;
+  color: #8c5211;
+}
+.roleNotice {
+  background: var(--focus);
+  color: var(--accent);
+}
+.forMeComment {
+  border-color: #f0b429 !important;
+  box-shadow: inset 4px 0 0 #f0b429, var(--shadow);
+  background: #fffdf5 !important;
+}
+.forMeBadge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+}
+.targetMemberRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 5px 0 2px;
+}
+.targetMemberChip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: #23253a;
+  background: var(--hover);
+}
+.memberTargetPicker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chipBtn {
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  gap: 5px;
+}
+.chipBtn i {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.player select.trackSwitch {
+  width: auto;
+  min-width: 110px;
+  max-width: 168px;
+  flex: none;
+  font-size: 12px;
+  padding: 6px 8px;
+}
+.groupLlmBox {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--side);
+}
+.groupLlmBox summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--ink);
+}
+.groupLlmFields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+.okText {
+  color: #1c6b4d;
+}
+.versionList,
+.audioTrackList,
+.userList {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 44vh;
+  overflow-y: auto;
+}
+.versionRow,
+.audioTrackRow,
+.userRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.versionRow.active,
+.audioTrackRow.active {
+  border-color: var(--accent);
+  background: var(--focus);
+}
+.disabledUser {
+  opacity: 0.65;
+}
+.versionMeta,
+.audioTrackInfo,
+.userInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.versionMeta {
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+}
+.versionActions {
+  gap: 6px;
+}
+.versionRenameForm {
+  width: 100%;
+}
+.versionCreateBox,
+.audioUploadBox {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--side);
+}
+.miniBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.miniBadge.ok {
+  background: #e6f7ef;
+  color: #1c6b4d;
+}
+.miniBadge.warn {
+  background: #fff1df;
+  color: #985215;
+}
+.uploadProgressWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.uploadProgressBar {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+.uploadProgressBar > div {
+  height: 100%;
+  background: var(--solid);
+  transition: width 0.15s ease;
+}
+.userForm {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.bindingPicker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bindingGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--side);
+}
+@media (hover: none), (pointer: coarse) {
+  .dragHandle {
+    display: none;
+  }
+  .miniOrderBtn {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    min-height: 30px;
+  }
+}
+@media (max-width: 1210px) {
+  .userDisplay {
+    display: none;
+  }
+  .identityGroup {
+    max-width: 36%;
+  }
+}
+@media (max-width: 900px) {
+  .identityGroup {
+    max-width: 62%;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .versionPill {
+    max-width: 100%;
+  }
+  .versionPill select {
+    max-width: 100%;
+  }
+}
+@media (max-width: 640px) {
+  .player select.trackSwitch {
+    width: auto;
+    max-width: 130px;
+    min-width: 90px;
+    font-size: 16px;
+  }
+  .versionPill select {
+    font-size: 14px;
+  }
+  .userBadgeBtn {
+    padding: 5px 6px;
+  }
+  .identityGroup {
+    max-width: 58%;
   }
 }

@@ -14,9 +14,26 @@ import {
   ListFilter,
   FolderOpen,
   DatabaseBackup,
+  Layers,
+  Copy,
+  Star,
+  AudioLines,
+  KeyRound,
+  UserPlus,
 } from 'lucide-react'
 import { Modal, Field, CheckBox, Actions, copyText, useStudio, type CommentDraft } from './ui'
-import type { GroupPreset, LyricLine, LyricSection, Song, ReviewComment, Member, SectionKind } from '../types'
+import type {
+  AuthUser,
+  GroupPreset,
+  LyricLine,
+  LyricSection,
+  Member,
+  MemberBinding,
+  ReviewComment,
+  SectionKind,
+  Song,
+  UserRole,
+} from '../types'
 import {
   findLine,
   linesOf,
@@ -33,10 +50,22 @@ import {
   usePreset,
 } from '../lib/song'
 import {
+  createAssignVersion,
+  deleteAssignVersion,
+  ensureAssignVersions,
+  renameAssignVersion,
+  setActiveAssignVersion,
+} from '../lib/assignVersions'
+import {
+  changePassword,
   clearLlmLogs,
+  createUser,
   deleteLlmKey,
+  deleteSongAudioApi,
+  deleteUser,
   fetchLlmLogs,
   fetchLlmModels,
+  fetchUsers,
   parseUploadedFile,
   requestLlmReview,
   requestLlmStructure,
@@ -44,6 +73,9 @@ import {
   submitSharedComment,
   testLlmConnection,
   tokenizeLines,
+  updateSongAudioApi,
+  updateUser,
+  uploadSongAudioApi,
   type LlmLogEntry,
   type LlmSuggestion,
   type LlmTestResult,
@@ -68,7 +100,7 @@ import { formatLrcTime } from '../lib/kana'
 import { COMMENT_CAT_LABELS } from '../lib/export'
 
 export type DialogState =
-  | { type: 'settings' | 'meta' | 'dict' | 'ai' | 'structure' }
+  | { type: 'settings' | 'meta' | 'dict' | 'ai' | 'structure' | 'versions' | 'audio' | 'users' | 'password' }
   | { type: 'group'; id: string }
   | { type: 'import'; id?: string }
   | { type: 'section'; section?: LyricSection }
@@ -107,6 +139,14 @@ export function WorkbenchModals({
       return <AIReview close={close} />
     case 'structure':
       return <StructureModal close={close} />
+    case 'versions':
+      return <AssignVersionsModal close={close} />
+    case 'audio':
+      return <AudioTracksModal close={close} />
+    case 'users':
+      return <UserManagerModal close={close} />
+    case 'password':
+      return <ChangePasswordModal close={close} />
     case 'comment':
       return (
         <CommentEditor
@@ -144,7 +184,12 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
   const [structuring, setStructuring] = useState(false)
   const [proposal, setProposal] = useState<StructureProposal | null>(null)
   const [showRaw, setShowRaw] = useState(true)
-  const llmReady = Boolean(db.settings.llm.endpoint && (db.settings.llm.hasApiKey || apiKey))
+  const selectedGroup = db.groups.find((g) => g.id === group)
+  const llmReady = Boolean(
+    (selectedGroup?.llm?.endpoint && selectedGroup?.llm?.hasApiKey) ||
+      (db.settings.llm.endpoint && (db.settings.llm.hasApiKey || apiKey)) ||
+      db.settings.llm.hasGlobalFallback
+  )
   const proposalReqRef = useRef(0)
   const textRef = useRef({ source, translation })
   const titleRef = useRef(title)
@@ -199,6 +244,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
         translation: snapTranslation,
         mode,
         llm: { ...db.settings.llm, apiKey },
+        groupId: group,
       })
       if (!isCurrent()) return
       if (!result.sections.length) {
@@ -428,19 +474,90 @@ function Metadata({ close }: Close) {
 }
 
 function Group({ id, close }: Close & { id: string }) {
-  const { db, song, commit, clearHistory } = useStudio()
+  const {
+    db,
+    song,
+    commit,
+    clearHistory,
+    authMode,
+    isSuperAdmin,
+    isGroupAdmin,
+    saveGroupAction,
+    deleteGroupAction,
+    applyGroupLlmStatus,
+    notify,
+  } = useStudio()
   const initial = db.groups.find((x) => x.id === id)
   const [g, set] = useState<GroupPreset>(
     () => initial || { id: uid(), name: '', members: [], createdAt: now() }
   )
   const [apply, toggle] = useState(true)
+  const canConfigGroupLlm = Boolean(id && (isSuperAdmin || isGroupAdmin))
+  const [showLlm, setShowLlm] = useState(false)
+  const [gEndpoint, setGEndpoint] = useState(() => initial?.llm?.endpoint || '')
+  const [gModel, setGModel] = useState(() => initial?.llm?.model || '')
+  const [gApiKey, setGApiKey] = useState('')
+  const [gClearKey, setGClearKey] = useState(false)
+  const [gHasStoredKey, setGHasStoredKey] = useState(() => Boolean(initial?.llm?.hasStoredKey))
+  const [gStoredMatches, setGStoredMatches] = useState(() => Boolean(initial?.llm?.storedEndpointMatches))
+  const [gModels, setGModels] = useState<string[]>([])
+  const [gModelMsg, setGModelMsg] = useState('')
+  const [gTesting, setGTesting] = useState(false)
+  const [gFetchingModels, setGFetchingModels] = useState(false)
+  const [gTestResult, setGTestResult] = useState<LlmTestResult | null>(null)
+  const hasGlobalFallback = Boolean(
+    db.settings.llm.hasGlobalFallback || (db.settings.llm.endpoint && db.settings.llm.hasApiKey)
+  )
+
   function patch(m: Member, p: Partial<Member>) {
     set({ ...g, members: g.members.map((x) => (x === m ? { ...m, ...p } : x)) })
   }
-  function save() {
+
+  async function runGroupLlmTest() {
+    const ep = gEndpoint.trim()
+    setGTesting(true)
+    setGTestResult(null)
+    try {
+      const res = await testLlmConnection(
+        { endpoint: ep, model: gModel.trim(), apiKey: gApiKey },
+        g.id
+      )
+      setGTestResult(res)
+    } catch (e) {
+      setGTestResult({ ok: false, error: (e as Error).message })
+    } finally {
+      setGTesting(false)
+    }
+  }
+
+  async function loadGroupModels() {
+    const ep = gEndpoint.trim()
+    setGFetchingModels(true)
+    setGModelMsg('')
+    try {
+      const res = await fetchLlmModels(
+        { endpoint: ep, model: gModel.trim(), apiKey: gApiKey },
+        g.id
+      )
+      if (!res.ok) setGModelMsg(res.error || '获取模型失败')
+      else {
+        const list = res.models || []
+        setGModels(list)
+        setGModelMsg(list.length ? `已获取 ${list.length} 个模型` : '接口返回空模型列表')
+        if (list.length && !gModel.trim()) setGModel(list[0])
+      }
+    } catch (e) {
+      setGModelMsg((e as Error).message)
+    } finally {
+      setGFetchingModels(false)
+    }
+  }
+
+  async function save() {
     if (apply && id) {
       const keptIds = new Set(g.members.map((x) => x.id))
       let affectedCount = 0
+      let deletedPrivateComments = 0
       const removedNames = new Set<string>()
       for (const s of db.songs) {
         if (s.groupId !== id) continue
@@ -458,27 +575,93 @@ function Group({ id, close }: Close & { id: string }) {
             }
           }
         }
+        for (const v of s.assignVersions || []) {
+          for (const mids of Object.values(v.assignments)) {
+            for (const mid of mids) {
+              if (mid !== 'ALL' && !keptIds.has(mid)) {
+                songAffected = true
+                removedNames.add(memberNameById.get(mid) || mid)
+              }
+            }
+          }
+        }
+        for (const c of s.comments) {
+          if (!c.targetMemberIds?.length) continue
+          const keptTargets = c.targetMemberIds.filter((mid) => keptIds.has(mid))
+          if (keptTargets.length === 0) deletedPrivateComments++
+        }
         if (songAffected) affectedCount++
       }
-      if (affectedCount > 0) {
-        const names = [...removedNames].join('、')
-        if (!confirm(`同步后将清除 ${affectedCount} 首歌曲中已移除成员（${names}）的歌割，继续吗？`))
-          return
+      if (affectedCount > 0 || deletedPrivateComments > 0) {
+        const parts: string[] = []
+        if (affectedCount > 0) {
+          parts.push(`清除 ${affectedCount} 首歌曲（含全部歌割版本）中已移除成员（${[...removedNames].join('、')}）的歌割`)
+        }
+        if (deletedPrivateComments > 0) {
+          parts.push(`删除 ${deletedPrivateComments} 条仅针对已移除成员的私密录音意见（不会转为公开）`)
+        }
+        if (!confirm(`同步后将${parts.join('，并')}，继续吗？`)) return
       }
     }
-    commit((d) => {
-      if (initial) d.groups[d.groups.findIndex((x) => x.id === id)] = g
-      else d.groups.push(g)
-      if (apply && id)
-        for (const s of d.songs)
-          if (s.groupId === id) {
-            usePreset(s, g.members)
-            s.updatedAt = now()
+
+    const ep = gEndpoint.trim()
+    if (canConfigGroupLlm && ep && !/^https?:\/\//i.test(ep)) {
+      throw Error('请输入完整的本团体 AI 端点地址')
+    }
+    const nextGroup: GroupPreset = {
+      ...g,
+      ...(canConfigGroupLlm
+        ? {
+            llm: {
+              endpoint: ep,
+              model: gModel.trim(),
+              hasApiKey: gClearKey ? false : Boolean(gApiKey.trim() || (gHasStoredKey && ep === (initial?.llm?.endpoint || '').trim())),
+              hasStoredKey: gClearKey ? false : Boolean(gApiKey.trim() || gHasStoredKey),
+              storedEndpointMatches: gClearKey
+                ? false
+                : Boolean(gApiKey.trim() || (gHasStoredKey && ep === (initial?.llm?.endpoint || '').trim())),
+            },
           }
-    })
-    if (apply && id && song.groupId === id) clearHistory()
+        : {}),
+    }
+
+    if (authMode === 'users') {
+      await saveGroupAction(nextGroup, !id, apply && Boolean(id))
+      if (canConfigGroupLlm) {
+        if (gClearKey) {
+          const st = await deleteLlmKey(g.id)
+          applyGroupLlmStatus(g.id, { endpoint: ep, model: gModel.trim(), ...st })
+        } else if (gApiKey.trim()) {
+          const st = await saveLlmKey(ep, gApiKey.trim(), g.id)
+          applyGroupLlmStatus(g.id, { endpoint: ep, model: gModel.trim(), ...st })
+        }
+      }
+    } else {
+      commit((d) => {
+        if (initial) d.groups[d.groups.findIndex((x) => x.id === id)] = nextGroup
+        else d.groups.push(nextGroup)
+        if (apply && id)
+          for (const s of d.songs)
+            if (s.groupId === id) {
+              usePreset(s, nextGroup.members)
+              s.updatedAt = now()
+            }
+      })
+      if (canConfigGroupLlm) {
+        if (gClearKey) {
+          const st = await deleteLlmKey(g.id)
+          applyGroupLlmStatus(g.id, { endpoint: ep, model: gModel.trim(), ...st })
+        } else if (gApiKey.trim()) {
+          const st = await saveLlmKey(ep, gApiKey.trim(), g.id)
+          applyGroupLlmStatus(g.id, { endpoint: ep, model: gModel.trim(), ...st })
+        }
+      }
+      if (apply && id && song.groupId === id) clearHistory()
+    }
+    notify(id ? '团体设置已保存' : '已创建团体')
     close()
   }
+
   return (
     <Modal close={close} title={id ? '团体成员预设' : '新建团体'}>
       <Field label="团体名称">
@@ -534,7 +717,128 @@ function Group({ id, close }: Close & { id: string }) {
         <Plus />
         添加成员
       </button>
-      {id && <CheckBox label="同步到此团体的已有歌曲" on={apply} change={toggle} />}
+      {id && <CheckBox label="同步到此团体的已有歌曲（含全部歌割版本）" on={apply} change={toggle} />}
+      {canConfigGroupLlm && (
+        <details
+          className="groupLlmBox"
+          open={showLlm}
+          onToggle={(e) => setShowLlm((e.currentTarget as HTMLDetailsElement).open)}
+        >
+          <summary>本团体 AI 配置（可选覆盖全局）</summary>
+          <div className="groupLlmFields">
+            <small className={hasGlobalFallback ? 'okText' : ''}>
+              {hasGlobalFallback
+                ? '全局共享密钥已就绪：本团留空时自动回退使用全局配置（不显示全局地址与密钥）。'
+                : '当前未配置全局共享密钥，如需使用 AI 功能请填写本团体端点与密钥。'}
+            </small>
+            <Field label="本团体端点（OpenAI 兼容）">
+              <input
+                type="url"
+                placeholder="https://…/v1（留空使用全局回退）"
+                value={gEndpoint}
+                onChange={(e) => {
+                  setGEndpoint(e.target.value)
+                  setGApiKey('')
+                  setGStoredMatches(false)
+                  setGTestResult(null)
+                }}
+              />
+            </Field>
+            <Field label="本团体 API Key">
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder={
+                  gHasStoredKey && gStoredMatches && gEndpoint.trim() === (initial?.llm?.endpoint || '').trim()
+                    ? '已加密保存（留空保持不变，输入可覆盖）'
+                    : '输入本团体专属 API Key（加密存储）'
+                }
+                value={gApiKey}
+                onChange={(e) => {
+                  setGApiKey(e.target.value)
+                  if (e.target.value.trim()) setGClearKey(false)
+                  setGTestResult(null)
+                }}
+              />
+            </Field>
+            {gHasStoredKey && (
+              <CheckBox
+                label="清除本团体已保存的 API Key"
+                on={gClearKey}
+                change={(checked) => {
+                  setGClearKey(checked)
+                  if (checked) {
+                    setGHasStoredKey(true)
+                    setGTestResult(null)
+                  }
+                }}
+              />
+            )}
+            <Field label="模型">
+              <div className="flex">
+                <input
+                  list="group-llm-models"
+                  value={gModel}
+                  placeholder="留空则回退或默认"
+                  onChange={(e) => setGModel(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="border"
+                  disabled={gFetchingModels}
+                  onClick={() => void loadGroupModels()}
+                >
+                  {gFetchingModels ? '获取中…' : '获取模型'}
+                </button>
+              </div>
+              <datalist id="group-llm-models">
+                {gModels.map((m) => (
+                  <option key={m} value={m} />
+                ))}
+              </datalist>
+            </Field>
+            {gModelMsg && <small>{gModelMsg}</small>}
+            <button
+              type="button"
+              className="border"
+              disabled={gTesting}
+              onClick={() => void runGroupLlmTest()}
+            >
+              <Activity size={14} />
+              {gTesting ? '测试中…' : '测试本团体 AI 连接'}
+            </button>
+            {gTestResult && (
+              <div className={'llmTestResult ' + (gTestResult.ok ? 'ok' : 'fail')} role="status">
+                <strong>{gTestResult.ok ? '连接成功' : '连接失败'}</strong>
+                <small>{gTestResult.ok ? `响应：${gTestResult.reply}` : gTestResult.error}</small>
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+      {id && isSuperAdmin && authMode === 'users' && (
+        <div>
+          <button
+            type="button"
+            className="border danger"
+            onClick={async () => {
+              const songCount = db.songs.filter((s) => s.groupId === id).length
+              if (!confirm(`删除团体「${g.name}」${songCount ? `及其 ${songCount} 首歌曲` : ''}？此操作无法撤销。`))
+                return
+              try {
+                await deleteGroupAction(id)
+                notify('已删除团体')
+                close()
+              } catch (e) {
+                notify((e as Error).message || '删除团体失败')
+              }
+            }}
+          >
+            <Trash2 size={14} />
+            删除此团体
+          </button>
+        </div>
+      )}
       <Actions close={close} save={save} disabled={!g.name.trim() || g.members.some((m) => !m.name.trim())} />
     </Modal>
   )
@@ -1308,7 +1612,7 @@ function Settings({ close, setKey, choose }: Close & Key & Choose) {
 }
 
 function AIReview({ close }: Close) {
-  const { song, db, apiKey, change, openSettings } = useStudio()
+  const { song, db, apiKey, change, openSettings, openGroup, canManageSettings } = useStudio()
   const [rows, set] = useState<LlmSuggestion[]>()
   const [error, fail] = useState('')
   const lines = linesOf(song)
@@ -1316,7 +1620,7 @@ function AIReview({ close }: Close) {
     const lyrics = lines.map((l) =>
       l.tokens.map((t) => (t.reading ? t.surface + '(' + t.reading + ')' : t.surface)).join('')
     )
-    requestLlmReview(lyrics, { ...db.settings.llm, apiKey })
+    requestLlmReview(lyrics, { ...db.settings.llm, apiKey }, song.groupId)
       .then((items) =>
         set(
           items.filter(
@@ -1337,8 +1641,11 @@ function AIReview({ close }: Close) {
       {error ? (
         <>
           <p className="error">{error}</p>
-          <button className="tint" onClick={openSettings}>
-            打开设置
+          <button
+            className="tint"
+            onClick={() => (canManageSettings ? openSettings() : openGroup(song.groupId))}
+          >
+            {canManageSettings ? '打开设置' : '打开团体 AI 配置'}
           </button>
         </>
       ) : !rows ? (
@@ -1394,23 +1701,51 @@ function AIReview({ close }: Close) {
   )
 }
 
+function inferLineMembers(song: Song, lineId: string): string[] {
+  if (lineId === 'GLOBAL') return []
+  const line = findLine(song, lineId)
+  if (!line) return []
+  const valid = new Set(song.members.map((m) => m.id))
+  const found = new Set<string>()
+  for (const t of line.tokens) {
+    for (const mid of t.assign || []) {
+      if (mid !== 'ALL' && valid.has(mid)) found.add(mid)
+    }
+  }
+  return [...found]
+}
+
 function CommentEditor({
   draft,
   close,
   mergeSharedComment,
   shareExpired = false,
 }: Close & MergeSharedComment & ShareExpiredFlag & { draft: CommentDraft }) {
-  const { db, song, commit, audio, notify, shared } = useStudio()
+  const {
+    db,
+    song,
+    rawSong,
+    audio,
+    notify,
+    shared,
+    authMode,
+    currentUser,
+    viewAssignVersionId,
+    saveCommentAction,
+    updateCommentAction,
+  } = useStudio()
   const [c, set] = useState<ReviewComment>(
     () =>
       draft.edit || {
         id: uid(),
         lineId: draft.lineId,
         quote: draft.quote,
-        author: db.settings.reviewerName,
+        author: currentUser?.displayName || db.settings.reviewerName,
         category: 'vocal',
         status: 'open',
         body: '',
+        targetMemberIds: !shared ? inferLineMembers(song, draft.lineId) : undefined,
+        assignVersionId: viewAssignVersionId || rawSong.activeAssignVersionId,
         createdAt: now(),
       }
   )
@@ -1422,23 +1757,42 @@ function CommentEditor({
   ]
     .filter(Boolean)
     .join('\n')
+  const selectedTargets = c.targetMemberIds || []
+  function toggleTargetMember(memberId: string) {
+    const next = selectedTargets.includes(memberId)
+      ? selectedTargets.filter((id) => id !== memberId)
+      : [...selectedTargets, memberId]
+    set({ ...c, targetMemberIds: next.length ? next : undefined })
+  }
   async function save() {
     if (shared && shareExpired) {
       throw Error('分享链接已失效，请先复制草稿后再向分享人索取新链接')
     }
-    let item = { ...c, timestamp: parseTime(time), author: c.author?.trim() || '审校', updatedAt: now() }
+    const cleanTargets = !shared && c.targetMemberIds?.length ? [...new Set(c.targetMemberIds)] : undefined
+    const item: ReviewComment = {
+      ...c,
+      timestamp: parseTime(time),
+      author: c.author?.trim() || currentUser?.displayName || '审校',
+      updatedAt: now(),
+      ...(cleanTargets ? { targetMemberIds: cleanTargets } : { targetMemberIds: undefined }),
+    }
+    if (!cleanTargets) delete item.targetMemberIds
     if (shared) {
-      const res = await submitSharedComment(share!, item)
+      const res = await submitSharedComment(share!, item as unknown as Record<string, unknown>)
       mergeSharedComment(res.comment)
-    } else {
-      commit((d) => {
-        const s = d.songs.find((s) => s.id === song.id)!
-        const i = s.comments.findIndex((x) => x.id === item.id)
-        if (i >= 0) s.comments[i] = item
-        else s.comments.push(item)
-        s.updatedAt = now()
-        if (!draft.edit) d.settings.reviewerName = item.author
+    } else if (draft.edit) {
+      await updateCommentAction(song.id, item.id, {
+        lineId: item.lineId,
+        category: item.category,
+        quote: item.quote,
+        suggestion: item.suggestion,
+        body: item.body,
+        timestamp: item.timestamp,
+        author: item.author,
+        targetMemberIds: cleanTargets ?? [],
       })
+    } else {
+      await saveCommentAction(song.id, item)
     }
     close()
     notify('批注已保存')
@@ -1474,7 +1828,20 @@ function CommentEditor({
         </div>
       )}
       <Field label="批注位置">
-        <select value={c.lineId} onChange={(e) => set({ ...c, lineId: e.target.value, quote: '' })}>
+        <select
+          value={c.lineId}
+          onChange={(e) => {
+            const nextLineId = e.target.value
+            const nextTargets =
+              !draft.edit && !shared ? inferLineMembers(song, nextLineId) : c.targetMemberIds
+            set({
+              ...c,
+              lineId: nextLineId,
+              quote: '',
+              targetMemberIds: nextTargets?.length ? nextTargets : undefined,
+            })
+          }}
+        >
           <option value="GLOBAL">整曲</option>
           {linesOf(song).map((l) => (
             <option key={l.id} value={l.id}>
@@ -1483,6 +1850,35 @@ function CommentEditor({
           ))}
         </select>
       </Field>
+      {!shared && song.members.length > 0 && (
+        <Field label="目标成员（不选则全员可见；选中后仅对应成员与管理员/审阅可见）">
+          <div className="memberTargetPicker">
+            <button
+              type="button"
+              className={!selectedTargets.length ? 'chipBtn active' : 'chipBtn border'}
+              onClick={() => set({ ...c, targetMemberIds: undefined })}
+            >
+              全员可见
+            </button>
+            {song.members.map((m) => {
+              const picked = selectedTargets.includes(m.id)
+              return (
+                <button
+                  type="button"
+                  key={m.id}
+                  aria-pressed={picked}
+                  className={picked ? 'chipBtn picked' : 'chipBtn border'}
+                  style={picked ? { background: m.color, color: '#1f2336' } : undefined}
+                  onClick={() => toggleTargetMember(m.id)}
+                >
+                  <i style={{ background: m.color }} />
+                  {m.name}
+                </button>
+              )
+            })}
+          </div>
+        </Field>
+      )}
       <div className="fields">
         <Field label="类别">
           <select
@@ -1497,11 +1893,20 @@ function CommentEditor({
           </select>
         </Field>
         <Field label="批阅人">
-          <input
-            placeholder="审校"
-            value={c.author || ''}
-            onChange={(e) => set({ ...c, author: e.target.value })}
-          />
+          {authMode === 'users' && !shared ? (
+            <input
+              readOnly
+              disabled
+              title="多用户模式下自动锁定为账号显示名称"
+              value={draft.edit ? c.author || '' : currentUser?.displayName || c.author || ''}
+            />
+          ) : (
+            <input
+              placeholder="审校"
+              value={c.author || ''}
+              onChange={(e) => set({ ...c, author: e.target.value })}
+            />
+          )}
         </Field>
       </div>
       <Field label="选中原文">
@@ -1542,6 +1947,775 @@ function CommentEditor({
         save={save}
         label={draft.edit ? '更新批注' : '提交批注'}
         disabled={(!c.body.trim() && !c.suggestion?.trim()) || (shared && shareExpired)}
+      />
+    </Modal>
+  )
+}
+
+function AssignVersionsModal({ close }: Close) {
+  const { rawSong, change, notify, viewAssignVersionId, setViewAssignVersionId } = useStudio()
+  const versions = rawSong.assignVersions || []
+  const [newName, setNewName] = useState('')
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameVal, setRenameVal] = useState('')
+
+  useEffect(() => {
+    if (!rawSong.assignVersions?.length) {
+      change((s) => {
+        ensureAssignVersions(s, uid)
+        s.updatedAt = now()
+      })
+    }
+  }, [rawSong.assignVersions?.length])
+
+  function create(mode: 'clone' | 'blank') {
+    const trimmed = newName.trim() || (mode === 'clone' ? `版本 ${versions.length + 1}` : `空白版本 ${versions.length + 1}`)
+    change((s) => {
+      const created = createAssignVersion(s, trimmed, mode, uid, viewAssignVersionId || s.activeAssignVersionId)
+      setActiveAssignVersion(s, created.id, true)
+      s.updatedAt = now()
+    })
+    setNewName('')
+    setViewAssignVersionId(undefined)
+    notify(`已创建并切换编辑「${trimmed}」`)
+  }
+
+  return (
+    <Modal title="管理歌割版本" close={close} wide>
+      <small>同一首歌共享歌词、注音、时间码与批注；每个版本独立保存「歌割分配 + 演唱记号」，改词/分词时全版本自动同步。</small>
+      <div className="versionList">
+        {versions.map((v) => {
+          const isDefault = v.id === rawSong.activeAssignVersionId
+          const isPreview = viewAssignVersionId === v.id && !isDefault
+          const isRenaming = renamingId === v.id
+          return (
+            <div className={'versionRow' + (isDefault ? ' active' : '')} key={v.id}>
+              {isRenaming ? (
+                <form
+                  className="flex versionRenameForm"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    if (!renameVal.trim()) return
+                    change((s) => {
+                      renameAssignVersion(s, v.id, renameVal)
+                      s.updatedAt = now()
+                    })
+                    setRenamingId(null)
+                    notify('已重命名版本')
+                  }}
+                >
+                  <input
+                    autoFocus
+                    value={renameVal}
+                    onChange={(e) => setRenameVal(e.target.value)}
+                    aria-label="新版本名称"
+                  />
+                  <button type="submit" className="primary">确定</button>
+                  <button type="button" className="border" onClick={() => setRenamingId(null)}>取消</button>
+                </form>
+              ) : (
+                <>
+                  <div className="versionMeta">
+                    <Layers size={15} />
+                    <strong>{v.name}</strong>
+                    {isDefault && <span className="miniBadge ok">默认编辑中</span>}
+                    {isPreview && <span className="miniBadge warn">预览中</span>}
+                  </div>
+                  <div className="flex wrap versionActions">
+                    {!isDefault && (
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => {
+                          change((s) => {
+                            setActiveAssignVersion(s, v.id, true)
+                            s.updatedAt = now()
+                          })
+                          setViewAssignVersionId(undefined)
+                          notify(`已将「${v.name}」设为默认编辑版本`)
+                        }}
+                      >
+                        设为默认
+                      </button>
+                    )}
+                    {!isDefault && (
+                      <button
+                        type="button"
+                        className="border"
+                        onClick={() => {
+                          setViewAssignVersionId(v.id)
+                          notify(`已预览「${v.name}」`)
+                          close()
+                        }}
+                      >
+                        预览
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="border"
+                      onClick={() => {
+                        const copyName = `${v.name} 副本`
+                        change((s) => {
+                          createAssignVersion(s, copyName, 'clone', uid, v.id)
+                          s.updatedAt = now()
+                        })
+                        notify(`已复制「${copyName}」`)
+                      }}
+                    >
+                      <Copy size={13} />
+                      复制
+                    </button>
+                    <button
+                      type="button"
+                      className="border"
+                      onClick={() => {
+                        setRenamingId(v.id)
+                        setRenameVal(v.name)
+                      }}
+                    >
+                      重命名
+                    </button>
+                    <button
+                      type="button"
+                      className="border danger"
+                      disabled={versions.length <= 1}
+                      onClick={() => {
+                        if (!confirm(`删除歌割版本「${v.name}」？此操作可用 Ctrl+Z 撤销。`)) return
+                        change((s) => {
+                          deleteAssignVersion(s, v.id)
+                          s.updatedAt = now()
+                        })
+                        if (viewAssignVersionId === v.id) setViewAssignVersionId(undefined)
+                        notify('已删除版本')
+                      }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="versionCreateBox">
+        <Field label="新建歌割版本（如：5 人原版 / 4 人代役版）">
+          <input
+            placeholder="输入新版本名称"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+          />
+        </Field>
+        <div className="flex wrap">
+          <button type="button" className="primary" onClick={() => create('clone')}>
+            <Copy size={14} />
+            复制当前版本新建
+          </button>
+          <button type="button" className="border" onClick={() => create('blank')}>
+            <Plus size={14} />
+            新建空白版本
+          </button>
+        </div>
+      </div>
+      <footer>
+        <button type="button" className="border" onClick={close}>完成</button>
+      </footer>
+    </Modal>
+  )
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB'
+}
+
+function AudioTracksModal({ close }: Close) {
+  const { rawSong, applyAudioTracks, notify } = useStudio()
+  const tracks = rawSong.audioTracks || []
+  const [label, setLabel] = useState('')
+  const [asDefault, setAsDefault] = useState(tracks.length === 0)
+  const [file, setFile] = useState<File | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [err, setErr] = useState('')
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editingLabel, setEditingLabel] = useState('')
+  const [busyTrackId, setBusyTrackId] = useState<string | null>(null)
+
+  async function handleUpload() {
+    if (!file) return
+    setErr('')
+    setUploading(true)
+    setProgress(0)
+    try {
+      const res = await uploadSongAudioApi(rawSong.id, file, {
+        label: label.trim() || file.name.replace(/\.[^.]+$/, ''),
+        isDefault: asDefault || tracks.length === 0,
+        onProgress: (pct) => setProgress(pct),
+      })
+      applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+      setFile(null)
+      setLabel('')
+      setAsDefault(false)
+      notify(`已上传音轨「${res.track.label}」`)
+    } catch (e) {
+      setErr((e as Error).message || '上传失败')
+    } finally {
+      setUploading(false)
+      setProgress(0)
+    }
+  }
+
+  return (
+    <Modal title="服务器 Demo 音轨管理" close={close} wide busy={uploading}>
+      <small>
+        支持 MP3（≤ 30 MiB）与 WAV（≤ 150 MiB，服务器自动以原采样率/声道转码为 256kbps CBR MP3，完成后立即删除临时 WAV）。每首歌最多 5 条；在线流式试听不提供下载。
+      </small>
+      <div className="audioTrackList">
+        {!tracks.length && <p className="noHits">尚未上传服务器音轨。</p>}
+        {tracks.map((t) => (
+          <div className={'audioTrackRow' + (t.isDefault ? ' active' : '')} key={t.id}>
+            {editingId === t.id ? (
+              <form
+                className="flex versionRenameForm"
+                onSubmit={async (e) => {
+                  e.preventDefault()
+                  if (!editingLabel.trim()) return
+                  setBusyTrackId(t.id)
+                  try {
+                    const res = await updateSongAudioApi(rawSong.id, t.id, { label: editingLabel.trim() })
+                    applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+                    setEditingId(null)
+                    notify('已更新音轨标签')
+                  } catch (error) {
+                    setErr((error as Error).message)
+                  } finally {
+                    setBusyTrackId(null)
+                  }
+                }}
+              >
+                <input
+                  autoFocus
+                  value={editingLabel}
+                  onChange={(e) => setEditingLabel(e.target.value)}
+                  aria-label="音轨名称"
+                />
+                <button type="submit" className="primary" disabled={busyTrackId === t.id}>保存</button>
+                <button type="button" className="border" onClick={() => setEditingId(null)}>取消</button>
+              </form>
+            ) : (
+              <>
+                <div className="audioTrackInfo">
+                  <div className="flex wrap">
+                    <AudioLines size={15} />
+                    <strong>{t.label}</strong>
+                    {t.isDefault && <span className="miniBadge ok"><Star size={11} /> 默认音轨</span>}
+                  </div>
+                  <small>
+                    {[
+                      t.bitrateKbps ? `${t.bitrateKbps} kbps` : 'MP3',
+                      t.sampleRate ? `${(t.sampleRate / 1000).toFixed(1)} kHz` : '',
+                      t.channels ? `${t.channels}ch` : '',
+                      t.durationSec ? `${Math.floor(t.durationSec / 60)}:${String(Math.floor(t.durationSec % 60)).padStart(2, '0')}` : '',
+                      formatBytes(t.sizeBytes),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </small>
+                </div>
+                <div className="flex wrap versionActions">
+                  {!t.isDefault && (
+                    <button
+                      type="button"
+                      className="border"
+                      disabled={busyTrackId === t.id}
+                      onClick={async () => {
+                        setBusyTrackId(t.id)
+                        try {
+                          const res = await updateSongAudioApi(rawSong.id, t.id, { isDefault: true })
+                          applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+                          notify(`已将「${t.label}」设为默认音轨`)
+                        } catch (error) {
+                          setErr((error as Error).message)
+                        } finally {
+                          setBusyTrackId(null)
+                        }
+                      }}
+                    >
+                      设为默认
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="border"
+                    onClick={() => {
+                      setEditingId(t.id)
+                      setEditingLabel(t.label)
+                    }}
+                  >
+                    重命名
+                  </button>
+                  <button
+                    type="button"
+                    className="border danger"
+                    disabled={busyTrackId === t.id}
+                    onClick={async () => {
+                      if (!confirm(`删除音轨「${t.label}」？服务器上的音频文件也会同步移除。`)) return
+                      setBusyTrackId(t.id)
+                      try {
+                        const res = await deleteSongAudioApi(rawSong.id, t.id)
+                        applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+                        notify('已删除音轨')
+                      } catch (error) {
+                        setErr((error as Error).message)
+                      } finally {
+                        setBusyTrackId(null)
+                      }
+                    }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        ))}
+      </div>
+      {tracks.length < 5 ? (
+        <div className="audioUploadBox">
+          <h3>上传新音轨（{tracks.length} / 5）</h3>
+          <div className="fields">
+            <Field label="音轨标签（如 Guide Demo / 伴奏 / 混音版）">
+              <input
+                placeholder="默认取文件名"
+                value={label}
+                disabled={uploading}
+                onChange={(e) => setLabel(e.target.value)}
+              />
+            </Field>
+            <Field label="选择 MP3 / WAV 文件">
+              <input
+                type="file"
+                accept=".mp3,.wav,audio/mpeg,audio/wav"
+                disabled={uploading}
+                onChange={(e) => {
+                  const chosen = e.target.files?.[0] || null
+                  setFile(chosen)
+                  if (chosen && !label.trim()) setLabel(chosen.name.replace(/\.[^.]+$/, ''))
+                }}
+              />
+            </Field>
+          </div>
+          <CheckBox label="上传后设为默认音轨" on={asDefault || tracks.length === 0} change={setAsDefault} />
+          {uploading && (
+            <div className="uploadProgressWrap" role="status">
+              <div className="uploadProgressBar">
+                <div style={{ width: `${progress}%` }} />
+              </div>
+              <small>
+                {progress < 100
+                  ? `上传中… ${progress}%`
+                  : '上传完成，服务器正在校验 / 转码为 256kbps MP3，请稍候…'}
+              </small>
+            </div>
+          )}
+          <div>
+            <button
+              type="button"
+              className="primary"
+              disabled={!file || uploading}
+              onClick={() => void handleUpload()}
+            >
+              <Upload size={15} />
+              {uploading ? '处理中…' : '开始上传'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <small className="error">已达到每首歌 5 条音轨上限，请先删除旧音轨再上传。</small>
+      )}
+      {err && <p className="error" role="alert">{err}</p>}
+      <footer>
+        <button type="button" className="border" disabled={uploading} onClick={close}>关闭</button>
+      </footer>
+    </Modal>
+  )
+}
+
+const ALL_ROLES: { value: UserRole; label: string }[] = [
+  { value: 'super_admin', label: '超级管理员' },
+  { value: 'group_admin', label: '团体管理员' },
+  { value: 'reviewer', label: '审阅' },
+  { value: 'member', label: '成员（只读）' },
+]
+
+function UserManagerModal({ close }: Close) {
+  const { db, currentUser, isSuperAdmin, notify } = useStudio()
+  const [users, setUsers] = useState<AuthUser[]>([])
+  const [loading, setLoading] = useState(true)
+  const [err, setErr] = useState('')
+  const [editing, setEditing] = useState<AuthUser | 'new' | null>(null)
+
+  const [username, setUsername] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [password, setPassword] = useState('')
+  const [role, setRole] = useState<UserRole>('member')
+  const [groupIds, setGroupIds] = useState<string[]>([])
+  const [bindings, setBindings] = useState<MemberBinding[]>([])
+  const [saving, setSaving] = useState(false)
+
+  const availableRoles = isSuperAdmin
+    ? ALL_ROLES
+    : ALL_ROLES.filter((r) => r.value === 'reviewer' || r.value === 'member')
+  const manageableGroups = isSuperAdmin
+    ? db.groups
+    : db.groups.filter((g) => currentUser?.groupIds.includes(g.id))
+
+  async function reload() {
+    setLoading(true)
+    setErr('')
+    try {
+      setUsers(await fetchUsers())
+    } catch (e) {
+      setErr((e as Error).message || '加载用户失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void reload()
+  }, [])
+
+  function openNew() {
+    setEditing('new')
+    setUsername('')
+    setDisplayName('')
+    setPassword('')
+    setRole('member')
+    setGroupIds(manageableGroups.length === 1 ? [manageableGroups[0].id] : [])
+    setBindings([])
+    setErr('')
+  }
+
+  function openEdit(u: AuthUser) {
+    setEditing(u)
+    setUsername(u.username)
+    setDisplayName(u.displayName)
+    setPassword('')
+    setRole(u.role)
+    setGroupIds([...u.groupIds])
+    setBindings(u.memberBindings ? u.memberBindings.map((b) => ({ ...b })) : [])
+    setErr('')
+  }
+
+  function toggleGroup(gid: string) {
+    const exists = groupIds.includes(gid)
+    const next = exists ? groupIds.filter((x) => x !== gid) : [...groupIds, gid]
+    setGroupIds(next)
+    if (exists) setBindings(bindings.filter((b) => b.groupId !== gid))
+  }
+
+  function toggleBinding(groupId: string, memberId: string) {
+    const hit = bindings.some((b) => b.groupId === groupId && b.memberId === memberId)
+    if (hit) setBindings(bindings.filter((b) => !(b.groupId === groupId && b.memberId === memberId)))
+    else setBindings([...bindings, { groupId, memberId }])
+  }
+
+  async function submitForm() {
+    setErr('')
+    const trimmedName = displayName.trim() || username.trim()
+    if (!trimmedName) return setErr('请填写显示名称')
+    if (editing === 'new') {
+      if (!/^[a-zA-Z0-9._-]{2,32}$/.test(username.trim())) {
+        return setErr('用户名需为 2–32 位字母、数字、点、下划线或连字符')
+      }
+      if (password.length < 8) return setErr('密码至少需要 8 位')
+    } else if (password && password.length < 8) {
+      return setErr('新密码至少需要 8 位')
+    }
+    if (role !== 'super_admin' && !(isSuperAdmin && role === 'reviewer') && groupIds.length === 0) {
+      return setErr('请至少选择一个所属团体')
+    }
+    setSaving(true)
+    try {
+      const payloadBindings =
+        role === 'member'
+          ? bindings.filter((b) => groupIds.includes(b.groupId))
+          : undefined
+      if (editing === 'new') {
+        await createUser({
+          username: username.trim(),
+          displayName: trimmedName,
+          password,
+          role,
+          groupIds: role === 'super_admin' ? [] : groupIds,
+          memberBindings: payloadBindings,
+        })
+        notify('已创建用户')
+      } else if (editing) {
+        await updateUser(editing.id, {
+          displayName: trimmedName,
+          role,
+          groupIds: role === 'super_admin' ? [] : groupIds,
+          memberBindings: payloadBindings,
+          ...(password ? { password } : {}),
+        })
+        notify('已更新用户')
+      }
+      setEditing(null)
+      await reload()
+    } catch (e) {
+      setErr((e as Error).message || '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title="用户与权限管理" close={close} wide busy={saving}>
+      {!editing ? (
+        <>
+          <div className="flex wrap">
+            <small>
+              {isSuperAdmin
+                ? '超级管理员可管理全部角色、团体与成员绑定。'
+                : '团体管理员仅可管理本团体的审阅与只读成员账号。'}
+            </small>
+            <button type="button" className="primary push" onClick={openNew}>
+              <UserPlus size={15} />
+              新建用户
+            </button>
+          </div>
+          {loading ? (
+            <p>加载用户列表…</p>
+          ) : (
+            <div className="userList">
+              {users.map((u) => {
+                const isSelf = u.id === currentUser?.id
+                const roleLabel = ALL_ROLES.find((r) => r.value === u.role)?.label || u.role
+                const groupNames =
+                  u.role === 'super_admin'
+                    ? '全部团体'
+                    : u.groupIds.length === 0
+                      ? u.role === 'reviewer'
+                        ? '全部团体'
+                        : '未分配'
+                      : u.groupIds
+                          .map((gid) => db.groups.find((g) => g.id === gid)?.name || gid)
+                          .join('、')
+                return (
+                  <div className={'userRow' + (u.disabled ? ' disabledUser' : '')} key={u.id}>
+                    <div className="userInfo">
+                      <div className="flex wrap">
+                        <strong>{u.displayName}</strong>
+                        <small>@{u.username}</small>
+                        <span className={'roleChip role-' + u.role}>{roleLabel}</span>
+                        {u.disabled && <span className="miniBadge warn">已停用</span>}
+                        {isSelf && <span className="miniBadge ok">当前账号</span>}
+                      </div>
+                      <small>团体：{groupNames}</small>
+                    </div>
+                    <div className="flex wrap versionActions">
+                      <button type="button" className="border" onClick={() => openEdit(u)}>
+                        编辑 / 改密
+                      </button>
+                      {!isSelf && (
+                        <>
+                          <button
+                            type="button"
+                            className="border"
+                            onClick={async () => {
+                              try {
+                                await updateUser(u.id, { disabled: !u.disabled })
+                                notify(u.disabled ? '已启用账号' : '已停用账号')
+                                await reload()
+                              } catch (e) {
+                                setErr((e as Error).message)
+                              }
+                            }}
+                          >
+                            {u.disabled ? '启用' : '停用'}
+                          </button>
+                          <button
+                            type="button"
+                            className="border danger"
+                            onClick={async () => {
+                              if (!confirm(`删除用户「${u.displayName}」（@${u.username}）？`)) return
+                              try {
+                                await deleteUser(u.id)
+                                notify('已删除用户')
+                                await reload()
+                              } catch (e) {
+                                setErr((e as Error).message)
+                              }
+                            }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          {err && <p className="error" role="alert">{err}</p>}
+          <footer>
+            <button type="button" className="border" onClick={close}>关闭</button>
+          </footer>
+        </>
+      ) : (
+        <div className="userForm">
+          <h3>{editing === 'new' ? '新建用户' : `编辑用户 · @${editing.username}`}</h3>
+          <div className="fields">
+            {editing === 'new' && (
+              <Field label="用户名（2–32 位字母/数字/._-）">
+                <input
+                  value={username}
+                  autoComplete="off"
+                  onChange={(e) => setUsername(e.target.value)}
+                />
+              </Field>
+            )}
+            <Field label="显示名称">
+              <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
+            </Field>
+          </div>
+          <div className="fields">
+            <Field label="角色">
+              <select value={role} onChange={(e) => setRole(e.target.value as UserRole)}>
+                {availableRoles.map((r) => (
+                  <option key={r.value} value={r.value}>{r.label}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label={editing === 'new' ? '初始密码（至少 8 位）' : '重置密码（留空不修改）'}>
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </Field>
+          </div>
+          {role !== 'super_admin' && (
+            <Field
+              label={
+                role === 'reviewer' && isSuperAdmin
+                  ? '所属团体（审阅不选代表可访问全部团体）'
+                  : '所属团体'
+              }
+            >
+              <div className="flex wrap">
+                {manageableGroups.map((g) => (
+                  <CheckBox
+                    key={g.id}
+                    label={g.name}
+                    on={groupIds.includes(g.id)}
+                    change={() => toggleGroup(g.id)}
+                  />
+                ))}
+              </div>
+            </Field>
+          )}
+          {role === 'member' && groupIds.length > 0 && (
+            <Field label="绑定团体成员（决定该账号可见的定向私密录音意见）">
+              <div className="bindingPicker">
+                {groupIds.map((gid) => {
+                  const g = manageableGroups.find((x) => x.id === gid)
+                  if (!g) return null
+                  return (
+                    <div key={gid} className="bindingGroup">
+                      <strong>{g.name}</strong>
+                      <div className="flex wrap">
+                        {g.members.map((m) => {
+                          const bound = bindings.some((b) => b.groupId === gid && b.memberId === m.id)
+                          return (
+                            <button
+                              type="button"
+                              key={m.id}
+                              aria-pressed={bound}
+                              className={bound ? 'chipBtn picked' : 'chipBtn border'}
+                              style={bound ? { background: m.color, color: '#1f2336' } : undefined}
+                              onClick={() => toggleBinding(gid, m.id)}
+                            >
+                              <i style={{ background: m.color }} />
+                              {m.name}
+                            </button>
+                          )
+                        })}
+                        {!g.members.length && <small>该团体暂无成员</small>}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </Field>
+          )}
+          {err && <p className="error" role="alert">{err}</p>}
+          <footer>
+            <button type="button" className="border" disabled={saving} onClick={() => setEditing(null)}>
+              返回列表
+            </button>
+            <button type="button" className="primary" disabled={saving} onClick={() => void submitForm()}>
+              {saving ? '保存中…' : editing === 'new' ? '创建用户' : '保存修改'}
+            </button>
+          </footer>
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+function ChangePasswordModal({ close }: Close) {
+  const { notify } = useStudio()
+  const [currentPassword, setCurrent] = useState('')
+  const [newPassword, setNext] = useState('')
+  const [confirmPassword, setConfirm] = useState('')
+  return (
+    <Modal title="修改密码" close={close} compact>
+      <div className="flex">
+        <KeyRound size={16} />
+        <small>修改密码后，其他设备上的旧登录会话将自动失效。</small>
+      </div>
+      <Field label="当前密码">
+        <input
+          type="password"
+          autoComplete="current-password"
+          value={currentPassword}
+          onChange={(e) => setCurrent(e.target.value)}
+        />
+      </Field>
+      <Field label="新密码（至少 8 位）">
+        <input
+          type="password"
+          autoComplete="new-password"
+          value={newPassword}
+          onChange={(e) => setNext(e.target.value)}
+        />
+      </Field>
+      <Field label="确认新密码">
+        <input
+          type="password"
+          autoComplete="new-password"
+          value={confirmPassword}
+          onChange={(e) => setConfirm(e.target.value)}
+        />
+      </Field>
+      <Actions
+        close={close}
+        label="更新密码"
+        disabled={!currentPassword || newPassword.length < 8 || newPassword !== confirmPassword}
+        save={async () => {
+          if (newPassword !== confirmPassword) throw Error('两次输入的新密码不一致')
+          await changePassword(currentPassword, newPassword)
+          notify('密码已更新')
+          close()
+        }}
       />
     </Modal>
   )

@@ -6,6 +6,47 @@ export type CommentCategory = 'vocal' | 'word' | 'rhythm' | 'mix' | 'assign' | '
 
 export type CommentStatus = 'open' | 'modified' | 'resolved';
 
+export type UserRole = 'super_admin' | 'group_admin' | 'reviewer' | 'member';
+
+export interface MemberBinding {
+  groupId: string;
+  memberId: string;
+}
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  groupIds: string[];
+  memberBindings?: MemberBinding[];
+  disabled?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AudioTrack {
+  id: string;
+  label: string;
+  filename: string;
+  bitrateKbps: number;
+  sampleRate?: number;
+  channels?: number;
+  durationSec?: number;
+  sizeBytes: number;
+  isDefault?: boolean;
+  uploadedAt: string;
+}
+
+export interface AssignVersion {
+  id: string;
+  name: string;
+  assignments: Record<string, string[]>;
+  marks: Record<string, VocalMark[]>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Member {
   id: string;
   name: string;
@@ -13,11 +54,23 @@ export interface Member {
   shortName?: string;
 }
 
+export interface LLMSettings {
+  endpoint: string;
+  apiKey: string;
+  hasApiKey?: boolean;
+  hasStoredKey?: boolean;
+  storedEndpointMatches?: boolean;
+  hasGlobalFallback?: boolean;
+  clearApiKey?: boolean;
+  model: string;
+}
+
 export interface GroupPreset {
   id: string;
   name: string;
   description?: string;
   members: Member[];
+  llm?: Omit<LLMSettings, 'apiKey'>;
   createdAt: string;
 }
 
@@ -63,6 +116,9 @@ export interface ReviewComment {
   body: string;
   timestamp?: number;     // seconds in demo audio
   author?: string;
+  authorUserId?: string;
+  targetMemberIds?: string[];
+  assignVersionId?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -82,22 +138,16 @@ export interface Song {
   bpm?: number;
   musicalKey?: string;
   notes?: string;
+  order?: number;
   members: Member[];      // copied from group preset, customizable per song
   sections: LyricSection[];
   comments: ReviewComment[];
+  assignVersions?: AssignVersion[];
+  activeAssignVersionId?: string;
+  audioTracks?: AudioTrack[];
   shareToken?: string;
   createdAt: string;
   updatedAt: string;
-}
-
-export interface LLMSettings {
-  endpoint: string;
-  apiKey: string;
-  hasApiKey?: boolean;
-  hasStoredKey?: boolean;
-  storedEndpointMatches?: boolean;
-  clearApiKey?: boolean;
-  model: string;
 }
 
 export interface WorkbenchDB {

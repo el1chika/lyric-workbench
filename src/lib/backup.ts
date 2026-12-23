@@ -1,4 +1,4 @@
-import type { CustomDictEntry, GroupPreset, Member, Song, WorkbenchDB } from '../types'
+import type { AssignVersion, CustomDictEntry, GroupPreset, Member, Song, VocalMark, WorkbenchDB } from '../types'
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -49,6 +49,17 @@ function list<T>(read: Reader<T>): Reader<T[]> {
     return Array.from(value, (v, i) => read(v, path + '[' + i + ']'))
   }
 }
+function recordOf<T>(read: Reader<T>): Reader<Record<string, T>> {
+  return (value, path) => {
+    check(record(value), path + ' 应为对象')
+    const out: Record<string, T> = {}
+    for (const [k, v] of Object.entries(value)) {
+      check(k.trim(), path + ' 键不能为空')
+      out[k] = read(v, path + '.' + k)
+    }
+    return out
+  }
+}
 function optional<T>(read: Reader<T>): Reader<T | undefined> {
   return (value, path) => value === undefined ? undefined : read(value, path)
 }
@@ -90,12 +101,21 @@ const readMembers = list(fields<Member>({
     return color
   },
 }))
-const readGroup = fields<GroupPreset>({
+const readGroup = fields<Omit<GroupPreset, 'llm'>>({
   id: required, name: required, description: optText, createdAt: required, members: readMembers,
 })
+const readMarks = list(oneOf<VocalMark>('breath', 'break', 'sustain', 'emphasis', 'whisper'))
+const readAssignVersions = list(fields<AssignVersion>({
+  id: required,
+  name: required,
+  assignments: recordOf(list(required)),
+  marks: recordOf(readMarks),
+  createdAt: validDate,
+  updatedAt: validDate,
+}))
 const songFields = {
   id: required, groupId: required, title: required, subtitle: optText, version: optText,
-  bpm: optional(number), musicalKey: optText, notes: optText,
+  bpm: optional(number), musicalKey: optText, notes: optText, order: optional(number),
   members: readMembers,
   sections: list(fields<Song['sections'][number]>({
     id: required, code: text, label: text, column: optional(oneOf(1, 2, 3)),
@@ -105,7 +125,7 @@ const songFields = {
       gapBefore: flag, isEnglish: flag, lineBreakAfter: optional(list(number)),
       tokens: list(fields({
         id: required, surface: text, reading: optText, romaji: optText, hasKanji: flag,
-        marks: optional(list(oneOf('breath', 'break', 'sustain', 'emphasis', 'whisper'))),
+        marks: optional(readMarks),
         assign: optional(list(required)), breakAfter: flag,
       })),
     })),
@@ -114,11 +134,15 @@ const songFields = {
     id: required, lineId: required, tokenIds: optional(list(required)), quote: optText,
     category: oneOf('vocal', 'word', 'rhythm', 'mix', 'assign', 'other'),
     status: oneOf('open', 'modified', 'resolved'), suggestion: optText, body: text,
-    timestamp: optional(number), author: optText, createdAt: validDate, updatedAt: optional(validDate),
+    timestamp: optional(number), author: optText, authorUserId: optText,
+    targetMemberIds: optional(list(required)), assignVersionId: optText,
+    createdAt: validDate, updatedAt: optional(validDate),
   })),
+  assignVersions: optional(readAssignVersions),
+  activeAssignVersionId: optional(required),
 }
 const readSongProject = fields(songFields)
-const readFullSong = fields<Omit<Song, 'shareToken'>>({ ...songFields, createdAt: required, updatedAt: required })
+const readFullSong = fields<Omit<Song, 'shareToken' | 'audioTracks'>>({ ...songFields, createdAt: required, updatedAt: required })
 
 export type RestoreSettings = {
   reviewerName?: string
@@ -162,6 +186,12 @@ function validateSong(song: Song) {
   }
   let orphanCount = 0
   for (const c of song.comments) {
+    if (c.targetMemberIds?.length) {
+      check(c.targetMemberIds.every(id => id !== 'ALL' && memberIds.has(id)), '批注目标成员不存在')
+      c.targetMemberIds = [...new Set(c.targetMemberIds)]
+    } else if (c.targetMemberIds) {
+      delete c.targetMemberIds
+    }
     if (c.lineId === 'GLOBAL') {
       check(!c.tokenIds?.length, '全曲批注不能引用词元')
     } else if (lines.has(c.lineId)) {
@@ -171,6 +201,25 @@ function validateSong(song: Song) {
       delete c.tokenIds
       orphanCount++
     }
+  }
+  if (song.assignVersions) {
+    const versionIds = uniqueIds(song.assignVersions, '歌割版本')
+    if (song.activeAssignVersionId !== undefined) {
+      check(versionIds.has(song.activeAssignVersionId), '默认歌割版本不存在')
+    }
+    for (const v of song.assignVersions) {
+      for (const [tid, assign] of Object.entries(v.assignments)) {
+        check(tokens.has(tid), '歌割版本引用了不存在的词元')
+        const ids = new Set(assign)
+        check(!ids.has('ALL') || ids.size === 1, '合唱不能混用个人歌割')
+        check([...ids].every(id => id === 'ALL' || memberIds.has(id)), '歌割版本引用了不存在的成员')
+      }
+      for (const tid of Object.keys(v.marks)) {
+        check(tokens.has(tid), '歌割版本记号引用了不存在的词元')
+      }
+    }
+  } else if (song.activeAssignVersionId !== undefined) {
+    delete song.activeAssignVersionId
   }
   return { lines, orphanCount }
 }
@@ -244,9 +293,43 @@ export function prepareSongImport(data: unknown, db: WorkbenchDB, uid: () => str
       }
     }
   }
+  const versionIds = new Map<string, string>()
+  if (song.assignVersions) {
+    for (const v of song.assignVersions) {
+      const oldVid = v.id
+      v.id = uid()
+      versionIds.set(oldVid, v.id)
+      const nextAssign: Record<string, string[]> = {}
+      for (const [oldTid, mids] of Object.entries(v.assignments)) {
+        const newTid = tokens.get(oldTid)
+        if (!newTid || !mids.length) continue
+        nextAssign[newTid] = [...new Set(mids)].map(id => id === 'ALL' ? id : members.get(id)!)
+      }
+      v.assignments = nextAssign
+      const nextMarks: AssignVersion['marks'] = {}
+      for (const [oldTid, mlist] of Object.entries(v.marks)) {
+        const newTid = tokens.get(oldTid)
+        if (!newTid || !mlist.length) continue
+        nextMarks[newTid] = [...new Set(mlist)]
+      }
+      v.marks = nextMarks
+    }
+    if (song.activeAssignVersionId) {
+      song.activeAssignVersionId = versionIds.get(song.activeAssignVersionId) ?? song.assignVersions[0]?.id
+    }
+  }
   const orphans = new Map<string, string>()
   for (const c of song.comments) {
     c.id = uid()
+    delete c.authorUserId
+    if (c.targetMemberIds?.length) {
+      c.targetMemberIds = [...new Set(c.targetMemberIds)].map(id => members.get(id)!)
+    }
+    if (c.assignVersionId) {
+      const mappedVid = versionIds.get(c.assignVersionId)
+      if (mappedVid) c.assignVersionId = mappedVid
+      else delete c.assignVersionId
+    }
     if (c.lineId === 'GLOBAL') continue
     const line = lines.get(c.lineId)
     if (line) {

@@ -14,7 +14,7 @@ import { share, useLibrary } from './lib/useLibrary'
 import { findLine, linesOf } from './lib/song'
 import { formatLrcTime } from './lib/kana'
 import type { LyricLine, Song, WorkspaceMode } from './types'
-import { Music2, Plus, PanelLeftOpen, AlertTriangle } from 'lucide-react'
+import { Music2, Plus, PanelLeftOpen, AlertTriangle, LogOut, KeyRound, Users } from 'lucide-react'
 
 const empty: Song = {
   id: '',
@@ -26,10 +26,88 @@ const empty: Song = {
   createdAt: '',
   updatedAt: '',
 }
+
+const ROLE_LABELS = {
+  super_admin: '超级管理员',
+  group_admin: '团体管理员',
+  reviewer: '审阅',
+  member: '成员',
+} as const
+
+function UserLoginScreen({
+  onLogin,
+  initialError,
+}: {
+  onLogin: (username: string, password: string) => Promise<void>
+  initialError?: string
+}) {
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState(initialError || '')
+  return (
+    <div className="loginPage">
+      <form
+        className="loginCard"
+        onSubmit={async (e) => {
+          e.preventDefault()
+          if (busy) return
+          setBusy(true)
+          setErr('')
+          try {
+            await onLogin(username, password)
+          } catch (error) {
+            setErr((error as Error).message || '登录失败')
+          } finally {
+            setBusy(false)
+          }
+        }}
+      >
+        <div className="loginBrand">
+          <img className="logo" src="/workbench.svg" alt="" width={40} height={40} />
+          <div>
+            <h2>歌词工作台</h2>
+            <small>Lyric Workbench · 请登录账号</small>
+          </div>
+        </div>
+        <label className="field">
+          <span>用户名</span>
+          <input
+            required
+            autoFocus
+            name="username"
+            autoComplete="username"
+            placeholder="输入用户名"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+          />
+        </label>
+        <label className="field">
+          <span>密码</span>
+          <input
+            required
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            placeholder="输入密码"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </label>
+        {err && <p className="error" role="alert">{err}</p>}
+        <button className="primary loginSubmit" disabled={busy || !username.trim() || !password}>
+          {busy ? '登录中…' : '登录'}
+        </button>
+      </form>
+    </div>
+  )
+}
+
 export default function App() {
   const lib = useLibrary()
   const { db, ready, error, change, commit, undo, canUndo, canRedo } = lib
   const song = lib.song || empty
+  const rawSong = lib.rawSong || empty
   const shared = share !== null
   const [mode, setMode] = useState<WorkspaceMode>(shared ? 'review' : 'edit')
   const [collapsed, collapse] = useState(() => window.innerWidth <= 1050)
@@ -60,6 +138,20 @@ export default function App() {
   const previousLine = lines[index - 1]
   const nextLine = lines[index + 1]
   const [stamped, setStamped] = useState({ id: '', seq: 0 })
+
+  const lastUserIdRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!lib.ready || shared) return
+    const uid = lib.currentUser?.id
+    if (uid && uid !== lastUserIdRef.current) {
+      lastUserIdRef.current = uid
+      if (lib.isReadOnlyMember) setMode('review')
+      else setMode('edit')
+    } else if (!uid) {
+      lastUserIdRef.current = undefined
+    }
+  }, [lib.ready, lib.currentUser?.id, lib.isReadOnlyMember, shared])
+
   useEffect(() => {
     document.title = song.title ? song.title + ' · 歌词工作台' : '歌词工作台 · Lyric Workbench'
   }, [song.title])
@@ -81,13 +173,13 @@ export default function App() {
     clearTimeout(stampTimer.current)
     setStamped((s) => ({ ...s, id: '' }))
     onLine(undefined)
-    setMode('edit')
+    setMode(lib.isReadOnlyMember ? 'review' : 'edit')
     if (window.innerWidth <= 1050) collapse(true)
   }
   function playAt(sec: number) {
     if (!Number.isFinite(sec) || sec < 0) return notify('时间码无效')
     const el = audio.current
-    if (!el?.src) return notify('请先加载本机 Demo 音频')
+    if (!el?.src) return notify('请先加载 Demo 音频')
     if (Number.isFinite(el.duration) && el.duration > 0 && sec > el.duration) {
       return notify('时间码超出当前音频时长')
     }
@@ -101,14 +193,22 @@ export default function App() {
     )
   }
   function stamp(target: LyricLine | undefined = selected, restamp = false) {
-    if (shared || !target) return
+    if (shared || !lib.canEditLight || !target) return
     const player = audio.current
-    if (!player?.src || !player.readyState) return notify('请先加载本机 Demo 音频')
+    if (!player?.src || !player.readyState) return notify('请先加载 Demo 音频')
     const time = player.currentTime
-    change((draft) => {
-      const line = findLine(draft, target.id)
-      if (line) line.timestamp = time
-    })
+    if (lib.isReviewer) {
+      void lib
+        .patchReviewerEditsAction(rawSong.id, {
+          lineTimestamps: [{ lineId: target.id, timestamp: time }],
+        })
+        .catch((err) => notify((err as Error).message || '打点保存失败'))
+    } else {
+      change((draft) => {
+        const line = findLine(draft, target.id)
+        if (line) line.timestamp = time
+      })
+    }
     setStamped((s) => ({ id: target.id, seq: s.seq + 1 }))
     clearTimeout(stampTimer.current)
     stampTimer.current = window.setTimeout(() => {
@@ -126,15 +226,20 @@ export default function App() {
     }
   }
   function compose(draft: CommentDraft) {
+    if (!shared && !lib.canReview) return
     open({ type: 'comment', draft })
   }
   useWindowKey((e) => {
     if (!ready || lib.conflict) return
     if (shared || editable(e.target) || document.querySelector('dialog[open]')) return
     if ((e.ctrlKey || e.metaKey) && ['z', 'y', 's'].includes(e.key.toLowerCase())) {
-      e.preventDefault()
-      if (e.key.toLowerCase() === 's') void lib.flush()
-      else undo(e.shiftKey || e.key.toLowerCase() === 'y')
+      if (e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        if (lib.canEditFull) void lib.flush()
+      } else if (lib.canEditFull && !lib.isPreviewVersion) {
+        e.preventDefault()
+        undo(e.shiftKey || e.key.toLowerCase() === 'y')
+      }
     }
     if ((mode === 'edit' || mode === 'booth') && selected && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
       e.preventDefault()
@@ -142,6 +247,7 @@ export default function App() {
       if (next) jump(next.id)
     }
     if (
+      lib.canEditLight &&
       (mode === 'booth' || mode === 'edit') &&
       !e.repeat &&
       !e.isComposing &&
@@ -159,7 +265,11 @@ export default function App() {
       }
     }
   })
-  if (lib.login)
+
+  if (lib.login) {
+    if (lib.authMode === 'users') {
+      return <UserLoginScreen onLogin={lib.loginWithPassword} initialError={error} />
+    }
     return (
       <form
         className="empty"
@@ -178,6 +288,7 @@ export default function App() {
         <button className="primary">打开工作台</button>
       </form>
     )
+  }
   if (lib.conflict)
     return (
       <div className="empty">
@@ -241,6 +352,7 @@ export default function App() {
   const context = {
     db,
     song,
+    rawSong,
     shared,
     mode,
     selected,
@@ -264,6 +376,38 @@ export default function App() {
     canRedo,
     openSettings: () => open({ type: 'settings' }),
     openGroup: (id: string) => open({ type: 'group', id }),
+    openVersions: () => open({ type: 'versions' }),
+    openAudioTracks: () => open({ type: 'audio' }),
+    openUsers: () => open({ type: 'users' }),
+    openPassword: () => open({ type: 'password' }),
+    authMode: lib.authMode,
+    currentUser: lib.currentUser,
+    isSuperAdmin: lib.isSuperAdmin,
+    isGroupAdmin: lib.isGroupAdmin,
+    isReviewer: lib.isReviewer,
+    isReadOnlyMember: lib.isReadOnlyMember,
+    canEditFull: lib.canEditFull,
+    canEditLight: lib.canEditLight,
+    canReview: lib.canReview,
+    canManageAudio: lib.canManageAudio,
+    canManageUsers: lib.canManageUsers,
+    canReorderGroups: lib.canReorderGroups,
+    canReorderSongs: lib.canReorderSongs,
+    canManageSettings: lib.canManageSettings,
+    logout: lib.logout,
+    viewAssignVersionId: lib.viewAssignVersionId,
+    setViewAssignVersionId: lib.setViewAssignVersionId,
+    isPreviewVersion: lib.isPreviewVersion,
+    saveCommentAction: lib.saveCommentAction,
+    updateCommentAction: lib.updateCommentAction,
+    deleteCommentAction: lib.deleteCommentAction,
+    patchReviewerEditsAction: lib.patchReviewerEditsAction,
+    saveGroupAction: lib.saveGroupAction,
+    deleteGroupAction: lib.deleteGroupAction,
+    deleteSongAction: lib.deleteSongAction,
+    reorderLibraryAction: lib.reorderLibraryAction,
+    applyAudioTracks: lib.applyAudioTracks,
+    applyGroupLlmStatus: lib.applyGroupLlmStatus,
   }
   return (
     <Studio.Provider value={context}>
@@ -323,14 +467,44 @@ export default function App() {
                   </button>
                 )}
                 <Music2 size={36} />
-                <h2>开始你的第一首歌</h2>
-                <button
-                  className="primary"
-                  onClick={() => open(db.groups.length ? { type: 'import' } : { type: 'group', id: '' })}
-                >
-                  <Plus />
-                  {db.groups.length ? '新建 / 导入歌曲' : '创建团体'}
-                </button>
+                {lib.isSuperAdmin || (lib.canEditFull && db.groups.length > 0) ? (
+                  <>
+                    <h2>开始你的第一首歌</h2>
+                    <button
+                      className="primary"
+                      onClick={() => open(db.groups.length ? { type: 'import' } : { type: 'group', id: '' })}
+                    >
+                      <Plus />
+                      {db.groups.length ? '新建 / 导入歌曲' : '创建团体'}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <h2>暂无可查看的歌曲</h2>
+                    <p>{lib.isGroupAdmin ? '请联系超级管理员为你分配团体。' : '请联系管理员为你分配团体或添加歌曲。'}</p>
+                  </>
+                )}
+                {lib.authMode === 'users' && lib.currentUser && (
+                  <div className="flex wrap" style={{ justifyContent: 'center' }}>
+                    <small>
+                      {lib.currentUser.displayName}（{ROLE_LABELS[lib.currentUser.role]}）
+                    </small>
+                    {lib.canManageUsers && (
+                      <button className="border" onClick={() => open({ type: 'users' })}>
+                        <Users />
+                        用户管理
+                      </button>
+                    )}
+                    <button className="border" onClick={() => open({ type: 'password' })}>
+                      <KeyRound />
+                      修改密码
+                    </button>
+                    <button className="border" onClick={() => void lib.logout()}>
+                      <LogOut />
+                      退出登录
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </main>
