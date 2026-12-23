@@ -41,7 +41,12 @@ npm run desktop:win
 npm run desktop:mac
 ```
 
-推送到 GitHub 后，也可在仓库 **Actions → Desktop Release** 中手动触发云端同时构建 Windows 与 macOS 安装包（见 [.github/workflows/desktop-release.yml](.github/workflows/desktop-release.yml)）。
+推送到 GitHub 后，可在仓库 **Actions → Desktop Release** 中手动触发构建（产物见 Artifacts），或推送 `v*` 标签自动构建并发布到 **Releases** 页面（见 [.github/workflows/desktop-release.yml](.github/workflows/desktop-release.yml)）：
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 桌面端默认将歌词库保存在系统应用数据目录：
 - Windows：`%APPDATA%\Lyric Workbench\data`

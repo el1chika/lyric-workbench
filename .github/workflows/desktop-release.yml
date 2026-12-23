@@ -16,6 +16,9 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
   build-windows:
     name: Build (windows-latest)
@@ -99,3 +102,62 @@ jobs:
             release/*.blockmap
             release/latest*.yml
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lyric-workbench-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          shopt -s nullglob
+          ASSETS=(
+            artifacts/*.exe
+            artifacts/*.dmg
+            artifacts/*.zip
+          )
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "No release assets found in artifacts/" >&2
+            ls -la artifacts/ || true
+            exit 1
+          fi
+          printf 'Uploading assets for %s:\n' "$TAG"
+          printf '  - %s\n' "${ASSETS[@]}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            cat > release-notes.md <<'EOF'
+          ## Lyric Workbench 桌面版
+
+          ### 下载说明
+          - **Windows 安装版**：`Lyric-Workbench-Setup-*-x64.exe`（支持自选目录与快捷方式）
+          - **Windows 便携版**：`Lyric-Workbench-Portable-*-x64.exe`（单文件免安装）
+          - **macOS (Apple Silicon M1–M4)**：`Lyric-Workbench-*-arm64.dmg`
+          - **macOS (Intel)**：`Lyric-Workbench-*-x64.dmg`
+
+          ### 未签名提示
+          - **Windows**：若弹出「Windows 已保护你的电脑」，点击 **更多信息 → 仍要运行**。
+          - **macOS**：若提示「无法验证开发者」，将应用拖入「应用程序」后在终端执行：
+            ```bash
+            xattr -cr "/Applications/Lyric Workbench.app"
+            ```
+          EOF
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Lyric Workbench ${TAG}" \
+              --notes-file release-notes.md
+          fi
