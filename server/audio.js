@@ -56,7 +56,7 @@ export function createAudioStore(root) {
     const run = transcodeQueue.then(async () => {
       if (req.aborted || res.destroyed) throw fail(400, 'Upload was cancelled')
       try {
-        await exec('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file', '-f', 'wav', '-i', input, '-vn', '-map', '0:a:0', '-c:a', 'libmp3lame', '-b:a', '256k', '-q:a', '0', '-y', output], commandOptions(120_000))
+        await exec('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file', '-f', 'wav', '-i', input, '-vn', '-map', '0:a:0', '-c:a', 'libmp3lame', '-b:a', '256k', '-compression_level', '0', '-y', output], commandOptions(120_000))
       } catch (error) {
         if (error.code === 'ENOENT') throw fail(503, 'WAV conversion requires ffmpeg')
         if (error.killed) throw fail(504, 'WAV conversion timed out')
