@@ -1569,9 +1569,10 @@ app.post('/api/llm-review', llmAccess, async (req, res) => {
       return res.status(400).json({ error: '无效或不允许的模型端点' })
     }
     const prompt = [
-      '你是日文歌词注音校对助手。请审阅以下日文歌词（已由本地词典初标假名），仅列出可能读错、一词多音、或歌词中常见特殊唱法的词（如 明日→あした/あす、青春→せいしゅん/あおはる、寂しい→さみしい/さびしい、一日、風、空、何、君 等）。',
+      '你是日文歌词注音校对助手。请审阅以下日文歌词（已由本地词典初标假名），仅列出当前读音有误、确实需要修改的词（如 明日→あした、複合語连浊/训读错误等）。',
+      '注意：若当前读音已经合理，或仅存在歌词特殊唱法可能（需要人工结合 Demo 复核）但没有确定的修改读音，请不要输出；每条建议的 suggested 必须与 current 不同。',
       '请严格返回 JSON 数组，不要多余文字，格式如下：',
-      '[{"lineIndex":0,"surface":"青春","current":"せいしゅん","suggested":"せいしゅん","alternatives":["あおはる"],"reason":"歌词中常见特殊唱法，建议对照 Demo 确认"}]',
+      '[{"lineIndex":0,"surface":"明日","current":"みょうにち","suggested":"あした","reason":"歌词语境中通常读作あした而非みょうにち"}]',
       '',
       '歌词：',
       ...lines.map((l, i) => `[${i}] ${l}`),
@@ -1603,7 +1604,24 @@ app.post('/api/llm-review', llmAccess, async (req, res) => {
     }
     const raw = chatContent(parseLlmEnvelope(upstream.raw, 'choices'))
     const jsonMatch = raw.match(/\[[\s\S]*\]/)
-    const suggestions = jsonMatch ? JSON.parse(jsonMatch[0]) : []
+    const parsedSuggestions = jsonMatch ? JSON.parse(jsonMatch[0]) : []
+    const normalizeReading = (value) => (typeof value === 'string' ? kataToHira(value).replace(/\s+/g, '') : '')
+    const suggestions = Array.isArray(parsedSuggestions)
+      ? parsedSuggestions.filter((item) => {
+          if (!item || typeof item !== 'object') return false
+          const surface = typeof item.surface === 'string' ? item.surface.trim() : ''
+          const suggested = normalizeReading(item.suggested)
+          if (!surface || !suggested) return false
+          const current = normalizeReading(item.current)
+          if (current && current === suggested) return false
+          if (Number.isInteger(item.lineIndex) && typeof lines[item.lineIndex] === 'string') {
+            const escaped = surface.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            const match = lines[item.lineIndex].match(new RegExp(`${escaped}\\(([^)]+)\\)`))
+            if (match && normalizeReading(match[1]) === suggested) return false
+          }
+          return true
+        })
+      : []
     log({
       ...logCtx,
       ok: true,

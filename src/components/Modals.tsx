@@ -1615,6 +1615,33 @@ function Settings({ close, setKey, choose }: Close & Key & Choose) {
   )
 }
 
+function normalizeReviewReading(value?: string): string {
+  if (typeof value !== 'string') return ''
+  return value
+    .replace(/[\u30a1-\u30f6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60))
+    .replace(/\s+/g, '')
+}
+
+function currentReadingForSurface(line: LyricLine, surface: string): string | undefined {
+  const exact = line.tokens.find((t) => t.surface === surface)
+  if (exact) return exact.reading || (!exact.hasKanji ? exact.surface : undefined)
+  for (let start = 0; start < line.tokens.length; start++) {
+    let accSurface = ''
+    let accReading = ''
+    let hasMissingKanjiReading = false
+    for (let end = start; end < line.tokens.length; end++) {
+      const tok = line.tokens[end]
+      accSurface += tok.surface
+      if (tok.reading) accReading += tok.reading
+      else if (!tok.hasKanji) accReading += tok.surface
+      else hasMissingKanjiReading = true
+      if (accSurface === surface) return hasMissingKanjiReading ? undefined : accReading
+      if (accSurface.length >= surface.length) break
+    }
+  }
+  return undefined
+}
+
 function AIReview({ close }: Close) {
   const { song, db, apiKey, change, openSettings, openGroup, canManageSettings } = useStudio()
   const [rows, set] = useState<LlmSuggestion[]>()
@@ -1627,15 +1654,25 @@ function AIReview({ close }: Close) {
     requestLlmReview(lyrics, { ...db.settings.llm, apiKey }, song.groupId)
       .then((items) =>
         set(
-          items.filter(
-            (x) =>
-              x &&
-              typeof x.surface === 'string' &&
-              x.surface &&
-              lines[x.lineIndex] &&
-              textOf(lines[x.lineIndex]).includes(x.surface) &&
-              typeof x.suggested === 'string'
-          )
+          items.filter((x) => {
+            if (
+              !x ||
+              typeof x.surface !== 'string' ||
+              !x.surface ||
+              !lines[x.lineIndex] ||
+              !textOf(lines[x.lineIndex]).includes(x.surface) ||
+              typeof x.suggested !== 'string'
+            ) {
+              return false
+            }
+            const suggested = normalizeReviewReading(x.suggested)
+            if (!suggested) return false
+            const currentFromLine = normalizeReviewReading(currentReadingForSurface(lines[x.lineIndex], x.surface))
+            if (currentFromLine && currentFromLine === suggested) return false
+            const currentFromModel = normalizeReviewReading(x.current)
+            if (currentFromModel && currentFromModel === suggested) return false
+            return true
+          })
         )
       )
       .catch((e) => fail(e.message))
@@ -1660,13 +1697,14 @@ function AIReview({ close }: Close) {
         rows.map((r, i) => {
           const line = lines[r.lineIndex]
           const token = line.tokens.find((t) => t.surface === r.surface)
+          const currentLabel = token?.reading || currentReadingForSurface(line, r.surface) || '—'
           function ignore() {
             set(rows!.filter((x) => x !== r))
           }
           return (
             <section className="suggest" key={i}>
               <strong>
-                {line.code} · {r.surface}　{token?.reading || '—'} → {r.suggested}
+                {line.code} · {r.surface}　{currentLabel} → {r.suggested}
               </strong>
               <div>{textOf(line)}</div>
               <small>{String(r.reason || '')}</small>

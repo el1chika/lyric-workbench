@@ -674,3 +674,70 @@ test('sortSongs 与 buildReviewMarkdown 支持三种排序及定向成员标签�
   const md = buildReviewMarkdown(song)
   assert.match(md, /针对成员：Member A、Member B/)
 })
+
+test('structure: 支持带子编号的段落头（如 [1A-1] / [1A-2] / [2C\'] / [D-1]）且前后端解析与译文对齐一致', async () => {
+  const { parseSectionHeader, parseStructureByRules, serializeSongForStructure } = structMod
+  const serverStruct = await import('../server/structure.js')
+
+  for (const parser of [parseSectionHeader, serverStruct.parseSectionHeader]) {
+    const h1 = parser('[1A-1] Aメロ / Verse 1-1')
+    assert.equal(h1?.code, '1A-1')
+    assert.equal(h1?.label, 'Aメロ / Verse 1-1')
+    assert.equal(h1?.kind, 'verse')
+
+    const h2 = parser('[1A-2] Aメロ / Verse 1-2')
+    assert.equal(h2?.code, '1A-2')
+    assert.equal(h2?.label, 'Aメロ / Verse 1-2')
+    assert.equal(h2?.kind, 'verse')
+
+    const h3 = parser("[2C'] ラストサビ")
+    assert.equal(h3?.code, "2C'")
+    assert.equal(h3?.kind, 'chorus')
+
+    const h4 = parser('[D-1] Bridge 1')
+    assert.equal(h4?.code, 'D-1')
+    assert.equal(h4?.kind, 'bridge')
+  }
+
+  const song = makeSong([
+    {
+      id: 's1', code: '1A-1', label: 'Aメロ / Verse 1-1', kind: 'verse', column: 1,
+      lines: [
+        { id: 'l1', code: 'L01', translation: '清晨醒来', tokens: [{ id: 't1', surface: '朝目が覚めて' }] },
+        { id: 'l2', code: 'L02', translation: '哎呀？好像有些奇怪', tokens: [{ id: 't2', surface: 'おや？何かが違うような' }] },
+      ],
+    },
+    {
+      id: 's2', code: '1A-2', label: 'Aメロ / Verse 1-2', kind: 'verse', column: 1,
+      lines: [
+        { id: 'l3', code: 'L03', translation: '平静的日子', tokens: [{ id: 't3', surface: '平和な日々が' }] },
+      ],
+    },
+    {
+      id: 's3', code: '2C-1', label: 'Chorus 2-1', kind: 'chorus', column: 2,
+      lines: [
+        { id: 'l4', code: 'L04', translation: '冲向未来', tokens: [{ id: 't4', surface: '未来へ走れ' }] },
+      ],
+    },
+  ])
+
+  const serialized = serializeSongForStructure(song, true)
+  for (const runRules of [parseStructureByRules, serverStruct.parseStructureByRules]) {
+    const parsed = runRules(serialized.lyrics, serialized.translation)
+    assert.equal(parsed.sections.length, 3)
+    assert.deepEqual(parsed.sections.map((s) => [s.code, s.label, s.column]), [
+      ['1A-1', 'Aメロ / Verse 1-1', 1],
+      ['1A-2', 'Aメロ / Verse 1-2', 1],
+      ['2C-1', 'Chorus 2-1', 2],
+    ])
+    assert.deepEqual(
+      parsed.sections.flatMap((s) => s.lines.map((l) => [l.jp, l.cn])),
+      [
+        ['朝目が覚めて', '清晨醒来'],
+        ['おや？何かが違うような', '哎呀？好像有些奇怪'],
+        ['平和な日々が', '平静的日子'],
+        ['未来へ走れ', '冲向未来'],
+      ]
+    )
+  }
+})

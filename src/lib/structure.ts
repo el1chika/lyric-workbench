@@ -55,34 +55,46 @@ function matchKnownHeaderCore(rawCore: string, extraLabel = ''): ParsedHeader | 
   if (!core || core.length > 36) return null
   const labelSuffix = stripTrailingColon(extraLabel)
 
-  if (/^(?:イントロ|intro|前奏)(?:\s*\d+)?$/i.test(core)) {
-    return { kind: 'other', code: 'Intro', label: labelSuffix || rawCore.trim(), autoKey: null }
+  const introMatch = core.match(/^(?:イントロ|intro|前奏)(?:([-_.])([0-9A-Za-z]+)|\s+(\d+))?$/i)
+  if (introMatch) {
+    const sub = introMatch[1] ? `${introMatch[1]}${introMatch[2]}` : introMatch[3] ? `-${introMatch[3]}` : ''
+    return { kind: 'other', code: `Intro${sub}`, label: labelSuffix || rawCore.trim(), autoKey: null }
   }
 
-  if (/^(?:アウトロ|outro|ending|尾声|结尾|結尾)(?:\s*\d+)?$/i.test(core)) {
-    return { kind: 'outro', code: 'Outro', label: labelSuffix || rawCore.trim(), autoKey: null }
+  const outroMatch = core.match(/^(?:アウトロ|outro|ending|尾声|结尾|結尾)(?:([-_.])([0-9A-Za-z]+)|\s+(\d+))?$/i)
+  if (outroMatch) {
+    const sub = outroMatch[1] ? `${outroMatch[1]}${outroMatch[2]}` : outroMatch[3] ? `-${outroMatch[3]}` : ''
+    return { kind: 'outro', code: `Outro${sub}`, label: labelSuffix || rawCore.trim(), autoKey: null }
   }
 
   if (/^(?:大サビ|ラスサビ|ラストサビ|final\s*[- ]?chorus|last\s*[- ]?chorus|终副歌|終副歌)$/i.test(core)) {
     return { kind: 'chorus', code: '3C', label: labelSuffix || rawCore.trim(), autoKey: null }
   }
 
-  if (/^(?:落ちサビ|おちサビ|おちさび|D\s*メロ|間奏|间奏|bridge|interlude|桥段|橋段)(?:\s*\d+)?$/i.test(core)) {
+  if (/^(?:落ちサビ|おちサビ|おちさび|D\s*メロ|間奏|间奏|bridge|interlude|桥段|橋段)(?:[-_.\s]\d+)?$/i.test(core)) {
     return { kind: 'bridge', code: 'D', label: labelSuffix || rawCore.trim(), autoKey: null }
   }
 
-  if (/^(?:C\s*メロ)(?:\s*\d+)?$/i.test(core)) {
+  if (/^(?:C\s*メロ)(?:[-_.\s]\d+)?$/i.test(core)) {
     return { kind: 'bridge', code: 'C', label: labelSuffix || rawCore.trim(), autoKey: null }
   }
 
-  if (core === 'D') {
-    return { kind: 'bridge', code: 'D', label: labelSuffix || 'Bridge', autoKey: null }
+  const dCodeMatch = core.match(/^D((?:[-_.][0-9A-Za-z]+|['′])?)$/i)
+  if (dCodeMatch) {
+    const sub = dCodeMatch[1] || ''
+    return {
+      kind: 'bridge',
+      code: `D${sub}`,
+      label: labelSuffix || (sub ? `Bridge ${sub.replace(/^[-_.]/, '')}` : 'Bridge'),
+      autoKey: null,
+    }
   }
 
-  const codeMatch = core.match(/^(\d+)([A-D])$/i)
+  const codeMatch = core.match(/^(\d+)([A-D])((?:[-_.][0-9A-Za-z]+|['′])?)$/i)
   if (codeMatch) {
     const num = Number(codeMatch[1])
     const letter = codeMatch[2].toUpperCase() as 'A' | 'B' | 'C' | 'D'
+    const sub = codeMatch[3] || ''
     const kindMap: Record<'A' | 'B' | 'C' | 'D', SectionKind> = {
       A: 'verse',
       B: 'prechorus',
@@ -90,14 +102,14 @@ function matchKnownHeaderCore(rawCore: string, extraLabel = ''): ParsedHeader | 
       D: 'bridge',
     }
     const defaultLabelMap: Record<'A' | 'B' | 'C' | 'D', string> = {
-      A: `Verse ${num}`,
-      B: `Pre-Chorus ${num}`,
-      C: num >= 3 ? 'Final Chorus' : `Chorus ${num}`,
-      D: 'Bridge',
+      A: `Verse ${num}${sub}`,
+      B: `Pre-Chorus ${num}${sub}`,
+      C: num >= 3 ? `Final Chorus${sub}` : `Chorus ${num}${sub}`,
+      D: `Bridge${sub}`,
     }
     return {
       kind: kindMap[letter],
-      code: `${num}${letter}`,
+      code: `${num}${letter}${sub}`,
       label: labelSuffix || defaultLabelMap[letter],
       autoKey: null,
       seqLetter: letter,
@@ -106,15 +118,16 @@ function matchKnownHeaderCore(rawCore: string, extraLabel = ''): ParsedHeader | 
   }
 
   const aMatch =
-    core.match(/^(\d+)\s*A\s*メロ$/i) ||
-    core.match(/^A\s*メロ\s*(\d*)$/i) ||
-    core.match(/^(?:verse|主歌)\s*(\d*)$/i) ||
-    core.match(/^(\d+)\s*(?:verse|主歌)$/i)
+    core.match(/^(\d+)\s*A\s*メロ((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^A\s*メロ\s*(\d*)((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^(?:verse|主歌)\s*(\d*)((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^(\d+)\s*(?:verse|主歌)((?:[-_.][0-9A-Za-z]+)?)$/i)
   if (aMatch) {
     const num = aMatch[1] ? Number(aMatch[1]) : null
+    const sub = aMatch[2] || ''
     return {
       kind: 'verse',
-      code: num ? `${num}A` : '',
+      code: num ? `${num}A${sub}` : '',
       label: labelSuffix || rawCore.trim(),
       autoKey: num ? null : 'A',
       seqLetter: 'A',
@@ -123,15 +136,16 @@ function matchKnownHeaderCore(rawCore: string, extraLabel = ''): ParsedHeader | 
   }
 
   const bMatch =
-    core.match(/^(\d+)\s*B\s*メロ$/i) ||
-    core.match(/^B\s*メロ\s*(\d*)$/i) ||
-    core.match(/^(?:pre\s*[- ]?\s*chorus|prechorus|预副歌|預副歌)\s*(\d*)$/i) ||
-    core.match(/^(\d+)\s*(?:pre\s*[- ]?\s*chorus|prechorus|预副歌|預副歌)$/i)
+    core.match(/^(\d+)\s*B\s*メロ((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^B\s*メロ\s*(\d*)((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^(?:pre\s*[- ]?\s*chorus|prechorus|预副歌|預副歌)\s*(\d*)((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^(\d+)\s*(?:pre\s*[- ]?\s*chorus|prechorus|预副歌|預副歌)((?:[-_.][0-9A-Za-z]+)?)$/i)
   if (bMatch) {
     const num = bMatch[1] ? Number(bMatch[1]) : null
+    const sub = bMatch[2] || ''
     return {
       kind: 'prechorus',
-      code: num ? `${num}B` : '',
+      code: num ? `${num}B${sub}` : '',
       label: labelSuffix || rawCore.trim(),
       autoKey: num ? null : 'B',
       seqLetter: 'B',
@@ -140,15 +154,16 @@ function matchKnownHeaderCore(rawCore: string, extraLabel = ''): ParsedHeader | 
   }
 
   const cMatch =
-    core.match(/^(\d+)\s*(?:サビ|さび)$/i) ||
-    core.match(/^(?:サビ|さび)\s*(\d*)$/i) ||
-    core.match(/^(?:chorus|副歌)\s*(\d*)$/i) ||
-    core.match(/^(\d+)\s*(?:chorus|副歌)$/i)
+    core.match(/^(\d+)\s*(?:サビ|さび)((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^(?:サビ|さび)\s*(\d*)((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^(?:chorus|副歌)\s*(\d*)((?:[-_.][0-9A-Za-z]+)?)$/i) ||
+    core.match(/^(\d+)\s*(?:chorus|副歌)((?:[-_.][0-9A-Za-z]+)?)$/i)
   if (cMatch) {
     const num = cMatch[1] ? Number(cMatch[1]) : null
+    const sub = cMatch[2] || ''
     return {
       kind: 'chorus',
-      code: num ? `${num}C` : '',
+      code: num ? `${num}C${sub}` : '',
       label: labelSuffix || rawCore.trim(),
       autoKey: num ? null : 'C',
       seqLetter: 'C',
@@ -179,12 +194,18 @@ export function parseSectionHeader(rawLine: string): ParsedHeader | null {
     if (known) return known
 
     if (rest) {
-      const restKnown = matchKnownHeaderCore(rest, '')
+      const restKnown =
+        matchKnownHeaderCore(rest, '') ||
+        rest
+          .split(/\s*[/／]\s*/)
+          .map((part) => matchKnownHeaderCore(part, ''))
+          .find(Boolean)
       if (restKnown) {
+        const useInsideCode = inside.length <= 12 && !/[。！？!?、,\s]/.test(inside)
         return {
           ...restKnown,
-          code: inside.length <= 8 ? inside : restKnown.code,
-          autoKey: inside.length <= 8 ? null : restKnown.autoKey,
+          code: useInsideCode ? inside : restKnown.code,
+          autoKey: useInsideCode ? null : restKnown.autoKey,
           label: rest,
         }
       }
@@ -198,7 +219,7 @@ export function parseSectionHeader(rawLine: string): ParsedHeader | null {
             autoKey: null,
           }
         }
-        if (/^(?:\d{2,3}|[A-Za-z]{1,2}\d{1,2})$/.test(inside) && !/[。！？!?、,]/.test(rest)) {
+        if (/^(?:\d{2,3}|[A-Za-z0-9]{1,4}(?:[-_.][A-Za-z0-9]{1,4})?)$/.test(inside) && !/[。！？!?、,]/.test(rest)) {
           return {
             kind: 'other',
             code: inside,
@@ -243,7 +264,7 @@ export function parseSectionHeader(rawLine: string): ParsedHeader | null {
 export function assignSectionColumns(sections: ProposedSection[]): ProposedSection[] {
   if (!sections.length) return sections
   const standardCount = sections.filter((s) =>
-    /^(?:intro|outro|[1-3][a-c]|c|d)$/i.test(s.code.trim())
+    /^(?:intro|outro|[1-3][a-c]|c|d)(?:[-_.][0-9a-z]+|['′])?$/i.test(s.code.trim())
   ).length
   const useStandard = standardCount >= Math.max(2, Math.ceil(sections.length * 0.5))
 
@@ -252,9 +273,9 @@ export function assignSectionColumns(sections: ProposedSection[]): ProposedSecti
     return sections.map((s) => {
       const code = s.code.trim().toUpperCase()
       let col = lastCol
-      if (code === 'INTRO' || /^1[A-C]$/.test(code)) col = 1
-      else if (/^2[A-C]$/.test(code)) col = 2
-      else if (code === 'C' || code === 'D' || /^3[A-C]$/.test(code) || code === 'OUTRO') col = 3
+      if (/^INTRO(?:[-_.][0-9A-Z]+)?$/.test(code) || /^1[A-C](?:[-_.][0-9A-Z]+|['′])?$/.test(code)) col = 1
+      else if (/^2[A-C](?:[-_.][0-9A-Z]+|['′])?$/.test(code)) col = 2
+      else if (/^(?:C|D|3[A-C]|OUTRO)(?:[-_.][0-9A-Z]+|['′])?$/.test(code)) col = 3
       else if (s.kind === 'bridge' || s.kind === 'outro') col = Math.max(2, lastCol)
       col = Math.max(1, Math.min(3, col))
       lastCol = Math.max(lastCol, col)

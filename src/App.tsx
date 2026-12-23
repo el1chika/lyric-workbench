@@ -177,7 +177,6 @@ export default function App() {
     clearTimeout(stampTimer.current)
     setStamped((s) => ({ ...s, id: '' }))
     onLine(undefined)
-    setMode(lib.isReadOnlyMember ? 'review' : 'edit')
     if (window.innerWidth <= 1050) collapse(true)
   }
   function playAt(sec: number) {
@@ -494,7 +493,7 @@ export default function App() {
           </div>
         )}
         <div className="workspace">
-          {!shared && mode !== 'booth' && !collapsed && <Sidebar {...{ open, choose, collapse }} />}
+          {!shared && !collapsed && <Sidebar {...{ open, choose, collapse }} />}
           <main>
             {shared ? (
               <ShareView />

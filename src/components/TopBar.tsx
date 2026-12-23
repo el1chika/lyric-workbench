@@ -208,7 +208,7 @@ export default function TopBar({
 
   return (
     <div className="top">
-      {collapsed && mode !== 'booth' && (
+      {collapsed && (
         <button className="sidebarToggle" title="展开歌曲库" aria-label="展开歌曲库" onClick={() => collapse(false)}>
           <PanelLeftOpen />
         </button>
