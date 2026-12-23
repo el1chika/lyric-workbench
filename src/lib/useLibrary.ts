@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type {
   AudioTrack,
   AuthUser,
@@ -11,6 +11,7 @@ import type {
 } from '../types'
 import {
   AdminRequired,
+  AssignConflictError,
   ConflictError,
   ShareExpired,
   cacheDB,
@@ -26,6 +27,7 @@ import {
   persistDB,
   saveCustomDictApi,
   saveLibraryOrderApi,
+  saveMemberAssignmentsApi,
   saveReviewerEditsApi,
   saveSongScoped,
   serverLibrary,
@@ -40,6 +42,35 @@ import {
 import { now, uid } from './song'
 import { prepareSongImport } from './backup'
 import { resolveSongView } from './assignVersions'
+import {
+  clearMemberDraft,
+  computeAssignmentsHash,
+  countAssignmentDiffs,
+  loadMemberDraft,
+  normalizeAssignMap,
+  overlayDraftAssignmentsOnSong,
+  pruneDraftToSong,
+  resolveTargetVersionMeta,
+  saveMemberDraft,
+  type MemberDraftView,
+  type SaveMemberDraftResult,
+  type StoredMemberDraft,
+} from './memberDraft'
+
+type DraftAssignments = StoredMemberDraft['assignments']
+type DraftSession = {
+  key: string
+  draft: StoredMemberDraft | null
+  baseMeta?: ReturnType<typeof resolveTargetVersionMeta>
+  persisted: boolean
+  past: DraftAssignments[]
+  future: DraftAssignments[]
+  group?: string
+}
+
+function emptyDraftSession(key: string, draft: StoredMemberDraft | null = null): DraftSession {
+  return { key, draft, persisted: true, past: [], future: [] }
+}
 
 type DictChange = { surface: string; before?: CustomDictEntry; after?: CustomDictEntry }
 type HistoryEntry = { song: Song; dict: DictChange[] }
@@ -77,6 +108,7 @@ export function useLibrary() {
   const authModeRef = useRef<'local' | 'users'>('local')
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
   const userRef = useRef<AuthUser | null>(null)
+  const authEpoch = useRef(0)
   const [shareExpired, setShareExpired] = useState(false)
   const shareSeq = useRef(0)
   const uncertain = useRef<WorkbenchDB | null>(null)
@@ -95,6 +127,7 @@ export function useLibrary() {
   const [viewAssignVersionId, setViewAssignVersionId] = useState<string | undefined>(undefined)
 
   function updateAuth(mode: 'local' | 'users', user: AuthUser | null) {
+    if (authModeRef.current !== mode || userRef.current?.id !== user?.id) authEpoch.current++
     authModeRef.current = mode
     userRef.current = user
     setAuthMode(mode)
@@ -172,10 +205,6 @@ export function useLibrary() {
   const [id, setId] = useState('')
   const selected = useRef('')
   const rawSong = db.songs.find((s) => s.id === id) || db.songs[0]
-  const viewSong = useMemo(
-    () => (rawSong ? resolveSongView(rawSong, viewAssignVersionId) : undefined),
-    [rawSong, viewAssignVersionId]
-  )
   const isPreviewVersion = Boolean(
     rawSong &&
     viewAssignVersionId &&
@@ -190,9 +219,14 @@ export function useLibrary() {
   const isSuperAdmin = isLocal || role === 'super_admin'
   const isGroupAdmin = !isLocal && role === 'group_admin'
   const isReviewer = !isLocal && role === 'reviewer'
-  const isReadOnlyMember = !isLocal && role === 'member'
+  const isMember = !isLocal && role === 'member'
+  const canEditAssignOnly = isMember && Boolean(currentUser?.canAssignLyrics)
+  const isReadOnlyMember = isMember && !currentUser?.canAssignLyrics
   const useWholeDbSync = isSuperAdmin
   const canEditFull = isSuperAdmin || isGroupAdmin
+  const canEditAssign = canEditFull || canEditAssignOnly
+  const canViewAssignHistory = share === null && Boolean(rawSong?.id)
+  const canManageAssignHistory = canEditFull
   const canEditLight = isSuperAdmin || isGroupAdmin || isReviewer
   const canReview = isSuperAdmin || isGroupAdmin || isReviewer
   const canManageAudio = isSuperAdmin || isGroupAdmin
@@ -205,6 +239,206 @@ export function useLibrary() {
   function show(data: WorkbenchDB) {
     state.current = data
     render(data)
+  }
+
+  function applySongFromServer(song: Song, rev?: number) {
+    const dbBefore = state.current
+    const index = dbBefore.songs.findIndex(s => s.id === song.id)
+    if (index < 0) return
+    const songs = [...dbBefore.songs]
+    songs[index] = song
+    const next = { ...dbBefore, songs, ...(typeof rev === 'number' ? { rev } : {}) }
+    song.comments.forEach(comment => known.current.add(comment.id))
+    if (activeSong(dbBefore)?.id === song.id) clearHistory()
+    show(next)
+    if (authModeRef.current === 'local') cacheDB(next, pending.current ? [...known.current] : undefined)
+  }
+
+  const targetMeta = useMemo(
+    () => canEditAssignOnly && rawSong ? resolveTargetVersionMeta(rawSong, viewAssignVersionId) : undefined,
+    [canEditAssignOnly, rawSong, viewAssignVersionId],
+  )
+  const draftUserId = targetMeta ? currentUser?.id : undefined
+  const draftSongId = targetMeta ? rawSong?.id : undefined
+  const draftVersionId = targetMeta?.versionId
+  const draftKey = draftUserId && draftSongId && draftVersionId
+    ? JSON.stringify([draftUserId, draftSongId, draftVersionId]) : ''
+  const target = draftUserId && draftSongId && draftVersionId && targetMeta
+    ? { key: draftKey, userId: draftUserId, songId: draftSongId, versionId: draftVersionId, meta: targetMeta }
+    : undefined
+  const [draftState, setDraftState] = useState(() => emptyDraftSession(''))
+  const draftRef = useRef(draftState)
+  const draftInFlight = useRef(new Set<string>())
+  const volatileDrafts = useRef(new Map<string, DraftSession>())
+  const hashRef = useRef<{ meta: NonNullable<typeof targetMeta>; value: string } | null>(null)
+
+  useLayoutEffect(() => {
+    if (draftRef.current.key === draftKey) return
+    const next = (draftKey && volatileDrafts.current.get(draftKey)) || emptyDraftSession(
+      draftKey,
+      draftUserId && draftSongId && draftVersionId ? loadMemberDraft(draftUserId, draftSongId, draftVersionId) : null,
+    )
+    draftRef.current = next
+    setDraftState(next)
+  }, [draftKey, draftUserId, draftSongId, draftVersionId])
+
+  useEffect(() => {
+    if (!target || !targetMeta) return
+    let current = true
+    void computeAssignmentsHash(targetMeta.assignments).then(value => {
+      if (!current || !value || draftRef.current.key !== target.key || userRef.current?.id !== target.userId) return
+      hashRef.current = { meta: targetMeta, value }
+      const session = draftRef.current
+      // Backfill only a draft actually based on this snapshot, not an older loaded draft.
+      if (session.draft && !session.draft.baseAssignmentsHash && session.baseMeta === targetMeta) {
+        persistDraftSession(target, { ...session, draft: { ...session.draft, baseAssignmentsHash: value } })
+      }
+    })
+    return () => { current = false }
+  }, [targetMeta, draftKey])
+
+  const draftSession = draftState.key === draftKey ? draftState : undefined
+  const currentDraft = draftSession?.draft
+  const prunedBase = useMemo(() => rawSong && targetMeta
+    ? pruneDraftToSong(rawSong, targetMeta.assignments).assignments : undefined, [rawSong, targetMeta])
+  const prunedDraft = useMemo(() => rawSong && currentDraft
+    ? pruneDraftToSong(rawSong, currentDraft.assignments).assignments : undefined, [rawSong, currentDraft?.assignments])
+  const dirtyCount = prunedBase && prunedDraft ? countAssignmentDiffs(prunedBase, prunedDraft) : 0
+  const draftSaving = draftInFlight.current.has(draftKey)
+  useEffect(() => {
+    if (target && currentDraft && !dirtyCount && !currentDraft.note?.trim() && !draftSaving &&
+        draftRef.current.key === target.key && draftRef.current.draft === currentDraft) clearTargetDraft(target)
+  }, [draftKey, currentDraft, dirtyCount, draftSaving])
+  const viewSong = useMemo(() => {
+    if (!rawSong) return undefined
+    const resolved = resolveSongView(rawSong, viewAssignVersionId)
+    return prunedDraft ? overlayDraftAssignmentsOnSong(resolved, prunedDraft) : resolved
+  }, [rawSong, viewAssignVersionId, prunedDraft])
+  const memberDraft: MemberDraftView | null = targetMeta ? {
+    versionId: targetMeta.versionId,
+    versionName: targetMeta.versionName,
+    dirtyCount,
+    savedAt: draftSession?.persisted ? currentDraft?.updatedAt : undefined,
+    hasDraft: Boolean(currentDraft),
+    saving: draftSaving,
+    note: currentDraft?.note ?? '',
+    canUndo: Boolean(draftSession?.past.length),
+    canRedo: Boolean(draftSession?.future.length),
+  } : null
+
+  function editableDraftSession() {
+    if (!target || !userRef.current?.canAssignLyrics || userRef.current.id !== target.userId ||
+        activeSong(state.current)?.id !== target.songId || draftRef.current.key !== target.key ||
+        draftInFlight.current.has(target.key)) return
+    return draftRef.current
+  }
+
+  function persistDraftSession(draftTarget: NonNullable<typeof target>, session: DraftSession) {
+    const { key, userId, songId, versionId } = draftTarget
+    const next: DraftSession = { ...session, persisted: true }
+    if (next.draft) next.persisted = saveMemberDraft(userId, songId, versionId, next.draft)
+    else clearMemberDraft(userId, songId, versionId)
+    if (next.persisted) volatileDrafts.current.delete(key)
+    else volatileDrafts.current.set(key, next)
+    draftRef.current = next
+    setDraftState(next)
+  }
+
+  function storeDraft(session: DraftSession, assignments: DraftAssignments, note: string) {
+    if (!target || !rawSong || !prunedBase) return
+    const comparable = pruneDraftToSong(rawSong, assignments).assignments
+    const hasChanges = countAssignmentDiffs(prunedBase, comparable) > 0 || Boolean(note.trim())
+    const baseMeta = session.baseMeta || (!session.draft ? target.meta : undefined)
+    const baseHash = hashRef.current?.meta === baseMeta ? hashRef.current?.value : undefined
+    const draft: StoredMemberDraft | null = hasChanges ? {
+      assignments,
+      baseVersionUpdatedAt: session.draft ? session.draft.baseVersionUpdatedAt : baseMeta?.updatedAt,
+      baseAssignmentsHash: session.draft?.baseAssignmentsHash || baseHash || '',
+      note,
+      updatedAt: now(),
+    } : null
+    persistDraftSession(target, { ...session, draft, baseMeta: draft ? baseMeta : undefined })
+  }
+
+  function updateMemberDraftAssignments(updater: (assignments: DraftAssignments) => void, group?: string) {
+    const session = editableDraftSession()
+    if (!target || !session) return
+    const previous = session.draft?.assignments || target.meta.assignments
+    const changed = normalizeAssignMap(previous)
+    updater(changed)
+    const assignments = normalizeAssignMap(changed)
+    if (!countAssignmentDiffs(previous, assignments)) return
+    const past = group && group === session.group && session.past.length
+      ? session.past : [...session.past.slice(-49), previous]
+    storeDraft({ ...session, past, future: [], group }, assignments, session.draft?.note ?? '')
+  }
+
+  function setMemberDraftNote(note: string) {
+    const session = editableDraftSession()
+    if (!session?.draft || session.draft.note === note) return
+    storeDraft({ ...session, group: undefined }, session.draft.assignments, note.slice(0, 120))
+  }
+
+  function undoMemberDraft(redo = false) {
+    const session = editableDraftSession()
+    if (!target || !session) return
+    const stack = redo ? session.future : session.past
+    const next = stack.at(-1)
+    if (!next) return
+    const previous = session.draft?.assignments || target.meta.assignments
+    const inverse = [...(redo ? session.past : session.future).slice(-49), previous]
+    storeDraft({ ...session, group: undefined,
+      past: redo ? inverse : stack.slice(0, -1),
+      future: redo ? stack.slice(0, -1) : inverse,
+    }, next, session.draft?.note ?? '')
+  }
+
+  function clearTargetDraft(draftTarget: NonNullable<typeof target>) {
+    clearMemberDraft(draftTarget.userId, draftTarget.songId, draftTarget.versionId)
+    volatileDrafts.current.delete(draftTarget.key)
+    if (draftRef.current.key !== draftTarget.key) return
+    const next = emptyDraftSession(draftTarget.key)
+    draftRef.current = next
+    setDraftState(next)
+  }
+
+  function discardMemberDraftAction() {
+    if (target && editableDraftSession()) clearTargetDraft(target)
+  }
+
+  async function saveMemberDraftAction(force = false): Promise<SaveMemberDraftResult> {
+    const session = editableDraftSession()
+    const draft = session?.draft
+    const latestSong = activeSong(state.current)
+    if (!target || !draft || !latestSong || (!force && !dirtyCount)) return { ok: false }
+    const epoch = authEpoch.current
+    draftInFlight.current.add(target.key)
+    historyChanged(v => v + 1)
+    try {
+      const hash = !force && (draft.baseAssignmentsHash || (session.baseMeta && await computeAssignmentsHash(session.baseMeta.assignments)))
+      if (authEpoch.current !== epoch) return { ok: false }
+      const result = await saveMemberAssignmentsApi(target.songId, {
+        versionId: target.versionId,
+        // The initial request keeps the original draft for conflict detection. A confirmed
+        // overwrite uses the latest server song, including the song returned by the 409.
+        assignments: force ? pruneDraftToSong(latestSong, draft.assignments).assignments : draft.assignments,
+        note: draft.note?.trim() || undefined,
+        baseVersionUpdatedAt: draft.baseVersionUpdatedAt ?? target.meta.updatedAt,
+        baseAssignmentsHash: hash || undefined,
+        force,
+      })
+      if (authEpoch.current === epoch) applySongFromServer(result.song, result.rev)
+      clearTargetDraft(target)
+      return { ok: true, changedCount: result.changedCount }
+    } catch (err) {
+      if (err instanceof AssignConflictError) {
+        return { conflict: true, message: err.message, serverSong: err.song, serverRev: err.rev }
+      }
+      throw err
+    } finally {
+      draftInFlight.current.delete(target.key)
+      historyChanged(v => v + 1)
+    }
   }
 
   function merge(rows: Incoming[]) {
@@ -551,6 +785,7 @@ export function useLibrary() {
   async function loginWithPassword(username: string, password: string) {
     setError('')
     const { user } = await loginUser(username.trim(), password)
+    volatileDrafts.current.clear()
     updateAuth('users', user)
     clearCachedDB()
     selected.current = ''
@@ -568,6 +803,7 @@ export function useLibrary() {
     blocked.current = false
     setConflict(undefined)
     await logoutUser()
+    volatileDrafts.current.clear()
     clearCachedDB()
     updateAuth('users', null)
     selected.current = ''
@@ -596,7 +832,7 @@ export function useLibrary() {
   useEffect(() => {
     void load()
     const leave = (e: BeforeUnloadEvent) => {
-      if (pending.current || saving.current || blocked.current) {
+      if (pending.current || saving.current || blocked.current || draftInFlight.current.size || volatileDrafts.current.size) {
         e.preventDefault()
         e.returnValue = true
       }
@@ -608,7 +844,7 @@ export function useLibrary() {
   useEffect(() => {
     if (!ready) return
     async function sync() {
-      if (document.hidden || blocked.current) return
+      if (document.hidden || blocked.current || draftInFlight.current.size) return
       if (share !== null) {
         await refreshShare(share)
         return
@@ -618,7 +854,7 @@ export function useLibrary() {
         return
       }
       const base = state.current
-      const stable = () => state.current === base && !pending.current && !saving.current && !blocked.current
+      const stable = () => state.current === base && !pending.current && !saving.current && !blocked.current && !draftInFlight.current.size
       try {
         const rev = await serverRevision()
         if (!stable()) return
@@ -642,6 +878,7 @@ export function useLibrary() {
         }
       } catch (e) {
         if (e instanceof AdminRequired && authModeRef.current === 'users') {
+          volatileDrafts.current.clear()
           updateAuth('users', null)
           clearCachedDB()
           show(blank)
@@ -997,9 +1234,14 @@ export function useLibrary() {
     isSuperAdmin,
     isGroupAdmin,
     isReviewer,
+    isMember,
     isReadOnlyMember,
     useWholeDbSync,
     canEditFull,
+    canEditAssignOnly,
+    canEditAssign,
+    canViewAssignHistory,
+    canManageAssignHistory,
     canEditLight,
     canReview,
     canManageAudio,
@@ -1010,6 +1252,13 @@ export function useLibrary() {
     viewAssignVersionId,
     setViewAssignVersionId,
     isPreviewVersion,
+    memberDraft,
+    updateMemberDraftAssignments,
+    setMemberDraftNote,
+    undoMemberDraft,
+    discardMemberDraftAction,
+    saveMemberDraftAction,
+    applySongFromServer,
     shareExpired,
     mergeSharedComment,
     status,

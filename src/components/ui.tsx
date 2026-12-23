@@ -11,6 +11,7 @@ import {
 } from 'react'
 import { X, Check } from 'lucide-react'
 import { formatLrcTime } from '../lib/kana'
+import type { MemberDraftView, SaveMemberDraftResult } from '../lib/memberDraft'
 import type {
   AudioTrack,
   AuthUser,
@@ -47,6 +48,7 @@ export interface Workspace {
   openSettings: () => void
   openGroup: (id: string) => void
   openVersions: () => void
+  openAssignHistory: () => void
   openAudioTracks: () => void
   openUsers: () => void
   openPassword: () => void
@@ -61,8 +63,13 @@ export interface Workspace {
   isSuperAdmin: boolean
   isGroupAdmin: boolean
   isReviewer: boolean
+  isMember: boolean
   isReadOnlyMember: boolean
   canEditFull: boolean
+  canEditAssignOnly: boolean
+  canEditAssign: boolean
+  canViewAssignHistory: boolean
+  canManageAssignHistory: boolean
   canEditLight: boolean
   canReview: boolean
   canManageAudio: boolean
@@ -75,7 +82,15 @@ export interface Workspace {
   viewAssignVersionId?: string
   setViewAssignVersionId: (id?: string) => void
   isPreviewVersion: boolean
+  memberDraft: MemberDraftView | null
+  updateMemberDraftAssignments: (updater: (assignments: Record<string, string[]>) => void, group?: string) => void
+  setMemberDraftNote: (note: string) => void
+  saveMemberDraftAction: (force?: boolean) => Promise<SaveMemberDraftResult>
+  requestMemberDraftSave: () => Promise<void>
+  discardMemberDraftAction: () => void
+  undoMemberDraft: (redo?: boolean) => void
   // Scoped API actions
+  applySongFromServer: (song: Song, rev?: number) => void
   saveCommentAction: (songId: string, comment: ReviewComment) => Promise<ReviewComment>
   updateCommentAction: (songId: string, commentId: string, patch: Partial<ReviewComment>) => Promise<ReviewComment | undefined>
   deleteCommentAction: (songId: string, commentId: string) => Promise<void>

@@ -25,6 +25,9 @@ export const canAccessGroup = (user, groupId) => Boolean(user && (
 ))
 export const canEditSongFull = (user, song) => ['super_admin', 'group_admin'].includes(user?.role) && canAccessGroup(user, song.groupId)
 export const canEditSongLight = (user, song) => ['super_admin', 'group_admin', 'reviewer'].includes(user?.role) && canAccessGroup(user, song.groupId)
+export const canEditAssignOnly = (user, song) => Boolean(user && user.role === 'member' && user.canAssignLyrics === true && canAccessGroup(user, song.groupId))
+export const canViewAssignHistory = (user, song) => canAccessGroup(user, song.groupId)
+export const canManageAssignHistory = canEditSongFull
 export const canManageAudio = canEditSongFull
 export const canManageUser = (actor, targetRole, targetGroupIds) => actor?.role === 'super_admin' || (
   actor?.role === 'group_admin' && ['reviewer', 'member'].includes(targetRole) &&
@@ -73,7 +76,9 @@ function passwordMatches(password, user) {
 function publicUser(user) {
   if (!user) return null
   const { id, username, displayName, role, groupIds, memberBindings, disabled, createdAt, updatedAt } = user
-  return { id, username, displayName, role, groupIds, memberBindings, disabled, createdAt, updatedAt }
+  return { id, username, displayName, role, groupIds, memberBindings, disabled, createdAt, updatedAt,
+    ...(role === 'member' ? { canAssignLyrics: Boolean(user.canAssignLyrics) } : {}),
+  }
 }
 
 function readRecords(file, label, valid, missing) {
@@ -91,6 +96,7 @@ function validUser(value) {
   return value && typeof value.id === 'string' && validUsername(value.username) && ROLES.includes(value.role) &&
     Array.isArray(value.groupIds) && value.groupIds.every((id) => typeof id === 'string') &&
     (!Object.hasOwn(value, 'memberBindings') || (Array.isArray(value.memberBindings) && value.memberBindings.every((b) => b && typeof b.groupId === 'string' && typeof b.memberId === 'string'))) &&
+    (!Object.hasOwn(value, 'canAssignLyrics') || typeof value.canAssignLyrics === 'boolean') &&
     /^[a-f0-9]{128}$/.test(value.passwordHash) && /^[a-f0-9]{32}$/.test(value.salt)
 }
 
@@ -100,6 +106,10 @@ function normalizedDetails(body, current) {
   const role = body.role ?? current?.role
   const groupIds = body.groupIds ?? current?.groupIds ?? []
   const disabled = body.disabled ?? current?.disabled ?? false
+  const assignPermissionSpecified = Object.hasOwn(body, 'canAssignLyrics')
+  if (assignPermissionSpecified && typeof body.canAssignLyrics !== 'boolean') throw fail(400, 'Invalid user details')
+  const currentAssignPermission = current?.role === 'member' ? current.canAssignLyrics : undefined
+  const canAssignLyrics = role === 'member' ? (assignPermissionSpecified ? body.canAssignLyrics : currentAssignPermission) : undefined
   if (typeof displayName !== 'string' || !displayName.trim() || displayName.length > 120 || !ROLES.includes(role) ||
     !Array.isArray(groupIds) || groupIds.some((id) => typeof id !== 'string' || !id || id.length > 200) ||
     typeof disabled !== 'boolean') throw fail(400, 'Invalid user details')
@@ -110,7 +120,7 @@ function normalizedDetails(body, current) {
     throw fail(400, 'Invalid member bindings')
   }
   const memberBindings = role === 'member' ? bindingInput.map(({ groupId, memberId }) => ({ groupId, memberId })) : undefined
-  return { displayName: displayName.trim(), role, groupIds: normalizedGroups, memberBindings, disabled }
+  return { displayName: displayName.trim(), role, groupIds: normalizedGroups, memberBindings, disabled, canAssignLyrics }
 }
 
 export function openAuth(root, env = process.env) {

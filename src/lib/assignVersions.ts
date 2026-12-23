@@ -27,11 +27,12 @@ export function snapshotTokensToVersion(song: Song, version: AssignVersion): Ass
 }
 
 /** Ensure song has at least one AssignVersion and a valid activeAssignVersionId. */
-export function ensureAssignVersions(song: Song, uidFn: () => string = defaultUid): AssignVersion[] {
+export function ensureAssignVersions(song: Song, _uidFn?: () => string): AssignVersion[] {
   if (!song.assignVersions || song.assignVersions.length === 0) {
     const ts = nowIso()
     const base: AssignVersion = {
-      id: uidFn(),
+      // Legacy songs already use this ID in member drafts and server history.
+      id: 'default',
       name: '默认版本',
       assignments: {},
       marks: {},

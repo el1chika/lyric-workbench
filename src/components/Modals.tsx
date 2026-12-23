@@ -95,12 +95,14 @@ import {
   type StructureProposal,
 } from '../lib/structure'
 import { StructureModal, StructurePreviewList } from './StructureModal'
+import AssignHistoryModal from './AssignHistoryModal'
 import { share } from '../lib/useLibrary'
 import { formatLrcTime } from '../lib/kana'
 import { COMMENT_CAT_LABELS } from '../lib/export'
 
 export type DialogState =
   | { type: 'settings' | 'meta' | 'dict' | 'ai' | 'structure' | 'versions' | 'audio' | 'users' | 'password' }
+  | { type: 'assign-history' }
   | { type: 'group'; id: string }
   | { type: 'import'; id?: string }
   | { type: 'section'; section?: LyricSection }
@@ -141,6 +143,8 @@ export function WorkbenchModals({
       return <StructureModal close={close} />
     case 'versions':
       return <AssignVersionsModal close={close} />
+    case 'assign-history':
+      return <AssignHistoryModal close={close} />
     case 'audio':
       return <AudioTracksModal close={close} />
     case 'users':
@@ -1953,7 +1957,7 @@ function CommentEditor({
 }
 
 function AssignVersionsModal({ close }: Close) {
-  const { rawSong, change, notify, viewAssignVersionId, setViewAssignVersionId } = useStudio()
+  const { rawSong, change, notify, viewAssignVersionId, setViewAssignVersionId, openAssignHistory } = useStudio()
   const versions = rawSong.assignVersions || []
   const [newName, setNewName] = useState('')
   const [renamingId, setRenamingId] = useState<string | null>(null)
@@ -2119,6 +2123,7 @@ function AssignVersionsModal({ close }: Close) {
         </div>
       </div>
       <footer>
+        <button type="button" className="border" onClick={openAssignHistory}>查看歌割历史</button>
         <button type="button" className="border" onClick={close}>完成</button>
       </footer>
     </Modal>
@@ -2348,7 +2353,7 @@ const ALL_ROLES: { value: UserRole; label: string }[] = [
   { value: 'super_admin', label: '超级管理员' },
   { value: 'group_admin', label: '团体管理员' },
   { value: 'reviewer', label: '审阅' },
-  { value: 'member', label: '成员（只读）' },
+  { value: 'member', label: '成员' },
 ]
 
 function UserManagerModal({ close }: Close) {
@@ -2362,6 +2367,7 @@ function UserManagerModal({ close }: Close) {
   const [displayName, setDisplayName] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState<UserRole>('member')
+  const [canAssignLyrics, setCanAssignLyrics] = useState(false)
   const [groupIds, setGroupIds] = useState<string[]>([])
   const [bindings, setBindings] = useState<MemberBinding[]>([])
   const [saving, setSaving] = useState(false)
@@ -2395,6 +2401,7 @@ function UserManagerModal({ close }: Close) {
     setDisplayName('')
     setPassword('')
     setRole('member')
+    setCanAssignLyrics(false)
     setGroupIds(manageableGroups.length === 1 ? [manageableGroups[0].id] : [])
     setBindings([])
     setErr('')
@@ -2406,6 +2413,7 @@ function UserManagerModal({ close }: Close) {
     setDisplayName(u.displayName)
     setPassword('')
     setRole(u.role)
+    setCanAssignLyrics(Boolean(u.canAssignLyrics))
     setGroupIds([...u.groupIds])
     setBindings(u.memberBindings ? u.memberBindings.map((b) => ({ ...b })) : [])
     setErr('')
@@ -2453,6 +2461,7 @@ function UserManagerModal({ close }: Close) {
           role,
           groupIds: role === 'super_admin' ? [] : groupIds,
           memberBindings: payloadBindings,
+          canAssignLyrics: role === 'member' ? canAssignLyrics : undefined,
         })
         notify('已创建用户')
       } else if (editing) {
@@ -2461,6 +2470,7 @@ function UserManagerModal({ close }: Close) {
           role,
           groupIds: role === 'super_admin' ? [] : groupIds,
           memberBindings: payloadBindings,
+          canAssignLyrics: role === 'member' ? canAssignLyrics : undefined,
           ...(password ? { password } : {}),
         })
         notify('已更新用户')
@@ -2482,7 +2492,7 @@ function UserManagerModal({ close }: Close) {
             <small>
               {isSuperAdmin
                 ? '超级管理员可管理全部角色、团体与成员绑定。'
-                : '团体管理员仅可管理本团体的审阅与只读成员账号。'}
+                : '团体管理员可管理本团体的审阅与成员账号（可为指定成员开启歌割分词权限）。'}
             </small>
             <button type="button" className="primary push" onClick={openNew}>
               <UserPlus size={15} />
@@ -2513,6 +2523,7 @@ function UserManagerModal({ close }: Close) {
                         <strong>{u.displayName}</strong>
                         <small>@{u.username}</small>
                         <span className={'roleChip role-' + u.role}>{roleLabel}</span>
+                        {u.role === 'member' && u.canAssignLyrics && <span className="permChip">可分词</span>}
                         {u.disabled && <span className="miniBadge warn">已停用</span>}
                         {isSelf && <span className="miniBadge ok">当前账号</span>}
                       </div>
@@ -2620,6 +2631,12 @@ function UserManagerModal({ close }: Close) {
                   />
                 ))}
               </div>
+            </Field>
+          )}
+          {role === 'member' && (
+            <Field label="歌割分词权限">
+              <CheckBox label="允许编辑歌割（仅限成员分配，无删除权限）" on={canAssignLyrics} change={setCanAssignLyrics} />
+              <small>开启后，该成员可为所属团体歌曲涂色分配成员（自动保存草稿，手动保存生效），不可修改原文、演唱记号或执行任何删除操作。</small>
             </Field>
           )}
           {role === 'member' && groupIds.length > 0 && (

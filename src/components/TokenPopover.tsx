@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BookPlus, Scissors, ArrowLeft, ArrowRight } from 'lucide-react'
+import { BookPlus, Scissors, ArrowLeft, ArrowRight, Eraser } from 'lucide-react'
 import { useStudio, Field, CheckBox, Modal, Actions } from './ui'
 import type { LyricLine, Token, VocalMark } from '../types'
 import { VOCAL_MARK_LABELS } from '../lib/export'
@@ -13,15 +13,57 @@ function hasDifferentSingers(left: Token, right: Token): boolean {
   return !sameAssign([...new Set(left.assign)], [...new Set(right.assign)])
 }
 
-export default function TokenPopover({
-  line,
-  token,
-  close,
-}: {
-  line: LyricLine
-  token: Token
-  close: () => void
-}) {
+type TokenPopoverProps = { line: LyricLine; token: Token; close: () => void }
+
+function MemberTokenPopover({ line, token, close }: TokenPopoverProps) {
+  const { song, memberDraft, updateMemberDraftAssignments } = useStudio()
+  const [nextAssign, setNextAssign] = useState(() => {
+    if (token.assign?.includes('ALL')) return ['ALL']
+    const memberIds = new Set(song.members.map(member => member.id))
+    return (token.assign ?? []).filter(id => memberIds.has(id))
+  })
+  const all = nextAssign.includes('ALL')
+  const saving = Boolean(memberDraft?.saving)
+  return (
+    <Modal title={`${line.code} · 成员分配：${token.surface}`} close={close}>
+      <p lang="ja"><strong>{token.surface}</strong>{token.reading && <small> · {token.reading}</small>}</p>
+      <div className="tokenAssignGrid" role="group" aria-label="可分配成员">
+        {song.members.map(member => {
+          const selected = !all && nextAssign.includes(member.id)
+          return (
+            <button type="button" key={member.id} aria-pressed={selected}
+              className={selected ? 'chipBtn picked' : 'chipBtn border'}
+              onClick={() => setNextAssign(previous => {
+                const ids = previous.filter(id => id !== 'ALL')
+                return ids.includes(member.id) ? ids.filter(id => id !== member.id) : [...ids, member.id]
+              })}>
+              <i style={{ background: member.color }} />
+              {member.name}
+            </button>
+          )
+        })}
+        <button type="button" aria-pressed={all} className={all ? 'active' : 'border'}
+          onClick={() => setNextAssign(all ? [] : ['ALL'])}>ALL（全员齐唱）</button>
+        <button type="button" aria-pressed={!nextAssign.length} className={!nextAssign.length ? 'active' : 'border'}
+          onClick={() => setNextAssign([])}><Eraser />清空分配</button>
+      </div>
+      <Actions close={close} label="应用到草稿" disabled={saving} save={() => {
+        updateMemberDraftAssignments(draft => {
+          if (nextAssign.length) draft[token.id] = [...nextAssign]
+          else delete draft[token.id]
+        })
+        close()
+      }} />
+    </Modal>
+  )
+}
+
+export default function TokenPopover(props: TokenPopoverProps) {
+  const { canEditAssignOnly } = useStudio()
+  return canEditAssignOnly ? <MemberTokenPopover {...props} /> : <FullTokenPopover {...props} />
+}
+
+function FullTokenPopover({ line, token, close }: TokenPopoverProps) {
   const { song, change, notify, isReviewer, patchReviewerEditsAction } = useStudio()
   const tokenId = token.id
   const liveIndex = line.tokens.findIndex((item) => item.id === tokenId)

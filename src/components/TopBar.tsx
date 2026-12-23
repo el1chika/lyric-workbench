@@ -11,6 +11,7 @@ import {
   MessageSquareText,
   Layers,
   AudioLines,
+  History,
   UserRound,
   KeyRound,
   Users,
@@ -64,6 +65,11 @@ export default function TopBar({
     authMode,
     currentUser,
     canEditFull,
+    canEditAssignOnly,
+    canViewAssignHistory,
+    memberDraft,
+    requestMemberDraftSave,
+    openAssignHistory,
     canManageAudio,
     canManageUsers,
     viewAssignVersionId,
@@ -173,7 +179,8 @@ export default function TopBar({
 
   function handleVersionChange(val: string) {
     if (val === '__manage__') {
-      if (canEditFull && versions.length === 0) {
+      if (!canEditFull) return
+      if (versions.length === 0) {
         change((s) => {
           ensureAssignVersions(s, uid)
           s.updatedAt = now()
@@ -191,7 +198,7 @@ export default function TopBar({
     } else {
       setViewAssignVersionId(val)
       const target = versions.find((v) => v.id === val)
-      if (target) notify(`已切换预览歌割版本：${target.name}`)
+      if (target) notify(`已切换${canEditAssignOnly ? '' : '预览'}歌割版本：${target.name}`)
     }
   }
 
@@ -253,6 +260,19 @@ export default function TopBar({
         ))}
       </nav>
       <div className="flex tools">
+        {canViewAssignHistory && (
+          <button type="button" title="歌割历史" className="border" onClick={openAssignHistory}>
+            <History />
+            <span>歌割历史</span>
+          </button>
+        )}
+        {canEditAssignOnly && !!memberDraft?.dirtyCount && (
+          <button type="button" className="save" title="保存分词草稿" aria-label="保存分词草稿"
+            disabled={memberDraft.saving} onClick={() => void requestMemberDraftSave()}>
+            {memberDraft.savedAt ? <CloudCheck /> : <CloudOff />}
+            <span>{memberDraft.saving ? '正在保存分词…' : `草稿 · ${memberDraft.dirtyCount} 处未提交`}</span>
+          </button>
+        )}
         {canEditFull && (
           <button title={status} className="save" onClick={() => void flush()}>
             {status.includes('重试') ? <CloudOff /> : <CloudCheck />}
@@ -288,6 +308,7 @@ export default function TopBar({
               <UserRound size={15} />
               <span className="userDisplay">{currentUser.displayName}</span>
               <b className={'roleChip role-' + currentUser.role}>{ROLE_LABELS[currentUser.role]}</b>
+              {canEditAssignOnly && <span className="permChip">可分词</span>}
             </button>
             {userMenuOpen && (
               <div className="userMenu" role="menu">

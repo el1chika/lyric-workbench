@@ -20,7 +20,28 @@ export interface AuthUser {
   role: UserRole;
   groupIds: string[];
   memberBindings?: MemberBinding[];
+  canAssignLyrics?: boolean;
   disabled?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AssignHistoryKind = 'auto' | 'manual' | 'restore' | 'baseline';
+
+export interface AssignHistorySnapshot {
+  id: string;
+  songId: string;
+  assignVersionId: string;
+  assignVersionName: string;
+  kind: AssignHistoryKind;
+  label?: string;
+  summary?: string;
+  authorName: string;
+  authorUserId?: string;
+  authorRole?: UserRole;
+  assignments: Record<string, string[]>;
+  tokenSurfaces?: Record<string, string>;
+  restoredFromId?: string;
   createdAt: string;
   updatedAt: string;
 }

@@ -20,6 +20,7 @@ import {
   ListMusic,
   PanelRight,
   UserRoundCog,
+  History,
 } from 'lucide-react'
 import type { LyricLine, LyricSection } from '../types'
 import { useStudio, CheckBox, Field, selectedQuote, LineMeta } from './ui'
@@ -279,6 +280,15 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     canRedo,
     openGroup,
     canEditFull,
+    canEditAssignOnly,
+    canViewAssignHistory,
+    openAssignHistory,
+    memberDraft,
+    updateMemberDraftAssignments,
+    undoMemberDraft,
+    setMemberDraftNote,
+    requestMemberDraftSave,
+    discardMemberDraftAction,
     canEditLight,
     canReview,
     isReviewer,
@@ -288,7 +298,8 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     setViewAssignVersionId,
   } = useStudio()
   const allowFullEdit = canEditFull && !isPreviewVersion
-  const allowTokenClick = (allowFullEdit || isReviewer) && !isReadOnlyMember && !isPreviewVersion
+  const allowAssignEdit = allowFullEdit || canEditAssignOnly
+  const allowTokenClick = allowFullEdit || (isReviewer && !isPreviewVersion) || canEditAssignOnly
   const previewVersionName = isPreviewVersion
     ? rawSong.assignVersions?.find((v) => v.id === viewAssignVersionId)?.name || '预览版本'
     : ''
@@ -309,7 +320,8 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   const prevSongIdRef = useRef(song.id)
   const refreshSeqRef = useRef(0)
   const active = brush?.filter((id) => id === 'ALL' || song.members.some((m) => m.id === id))
-  const painting = allowFullEdit && brush !== null && (!brush.length || !!active?.length)
+  const brushLocked = Boolean(memberDraft?.saving)
+  const painting = allowAssignEdit && !brushLocked && brush !== null && (!brush.length || !!active?.length)
   const currentLine = editing ? findLine(song, editing.lineId) : undefined
   const currentTokenIndex =
     currentLine && editing ? currentLine.tokens.findIndex((item) => item.id === editing.tokenId) : -1
@@ -325,6 +337,12 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   useLayoutEffect(() => {
     currentSongIdRef.current = song.id
   }, [song.id])
+  useLayoutEffect(() => {
+    anchor.current = undefined
+    drag.current = ''
+    paintedDownRef.current = false
+    setEditing(undefined)
+  }, [memberDraft?.versionId])
   useEffect(() => {
     if (prevSongIdRef.current !== song.id) {
       prevSongIdRef.current = song.id
@@ -342,6 +360,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     const stop = () => (drag.current = '')
     const reset = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (brushLocked) return
         setBrush(null)
         setMulti(false)
         setMoveMenuLineId(null)
@@ -365,7 +384,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
       window.removeEventListener('keydown', reset)
       window.removeEventListener('mousedown', closeMenu)
     }
-  }, [])
+  }, [brushLocked])
   function handleMoveLine(lineId: string, targetSectionId: string, position: 'start' | 'end') {
     const line = findLine(song, lineId)
     const targetSec = song.sections.find((sec) => sec.id === targetSectionId)
@@ -383,23 +402,35 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   }
   function applyPaint(id: string, i: number, shiftKey: boolean, groupKey?: string) {
     const from = shiftKey ? anchor.current : undefined
-    change((s) => {
-      const rows = linesOf(s)
+    function tokensInRange(target: typeof song) {
+      const rows = linesOf(target)
       const tokens = rows.flatMap((l) => l.tokens)
       const first = rows.find((l) => l.id === from?.id)
-      const last = findLine(s, id)
-      if (!last || !last.tokens.length) return
+      const last = rows.find((l) => l.id === id)
+      if (!last?.tokens.length) return []
       const bounds = (l: LyricLine, n: number) =>
         word ? [tokens.indexOf(l.tokens[n])] : [tokens.indexOf(l.tokens[0]), tokens.indexOf(l.tokens.at(-1)!)]
       const range = [
         ...bounds(last, i),
         ...(first && from && (!word || first.tokens[from.i]) ? bounds(first, from.i) : []),
       ].filter((n) => n >= 0)
-      if (!range.length) return
-      for (const t of tokens.slice(Math.min(...range), Math.max(...range) + 1))
-        t.assign = active?.length ? [...active] : undefined
-      syncActiveVersionFromTokens(s)
-    }, groupKey)
+      return range.length ? tokens.slice(Math.min(...range), Math.max(...range) + 1) : []
+    }
+    if (canEditAssignOnly) {
+      const slice = tokensInRange(song)
+      if (!slice.length) return
+      updateMemberDraftAssignments(draft => {
+        for (const token of slice) {
+          if (active?.length) draft[token.id] = [...active]
+          else delete draft[token.id]
+        }
+      }, groupKey)
+    } else if (allowFullEdit) {
+      change(s => {
+        for (const token of tokensInRange(s)) token.assign = active?.length ? [...active] : undefined
+        syncActiveVersionFromTokens(s)
+      }, groupKey)
+    }
     anchor.current = { id, i }
     select(id)
   }
@@ -450,13 +481,14 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   }
   return (
     <>
-      {allowFullEdit && (
+      {allowAssignEdit && (
         <div className="brush flex">
           <div className="segment">
             {['整行上色', '按词上色'].map((label, i) => (
               <button
                 key={label}
                 className={+word === i ? 'chosen' : ''}
+                disabled={brushLocked}
                 onClick={() => {
                   setWord(!!i)
                   anchor.current = undefined
@@ -468,21 +500,23 @@ export default function EditorView({ open }: { open: OpenDialog }) {
           </div>
           <span className="rule" />
           <button
-            className={!painting ? 'active' : ''}
-            title="编辑词语 (Esc)"
+            className={!brushLocked && !painting ? 'active' : ''}
+            disabled={brushLocked}
+            title={canEditAssignOnly ? '点选词语分配成员 (Esc)' : '编辑词语 (Esc)'}
             onClick={() => {
               setBrush(null)
               setMulti(false)
             }}
           >
             <MousePointer2 />
-            编辑
+            {canEditAssignOnly ? '点选' : '编辑'}
           </button>
           {song.members.map((m) => (
             <button
               className={'swatch ' + (active?.includes(m.id) ? 'picked' : '')}
               key={m.id}
               title={m.name} aria-pressed={!!active?.includes(m.id)}
+              disabled={brushLocked}
               style={{ background: m.color }}
               onClick={() => {
                 if (!multi) return setBrush([m.id])
@@ -494,11 +528,14 @@ export default function EditorView({ open }: { open: OpenDialog }) {
               {m.name}
             </button>
           ))}
-          <button title="管理成员" onClick={() => openGroup(song.groupId)}>
-            <UserRoundCog />
-          </button>
+          {allowFullEdit && (
+            <button title="管理成员" onClick={() => openGroup(song.groupId)}>
+              <UserRoundCog />
+            </button>
+          )}
           <button
             title="自由选择多名合唱成员"
+            disabled={brushLocked}
             aria-pressed={multi}
             className={multi ? 'active' : ''}
             onClick={() => {
@@ -513,6 +550,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
           </button>
           <button
             aria-pressed={!!active?.includes('ALL')}
+            disabled={brushLocked}
             className={'all ' + (active?.includes('ALL') ? 'picked' : '')}
             onClick={() => {
               setMulti(false)
@@ -524,6 +562,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
           <button
             className={active?.length === 0 ? 'active' : ''}
             title="橡皮擦"
+            disabled={brushLocked}
             onClick={() => {
               setMulti(false)
               setBrush([])
@@ -532,13 +571,15 @@ export default function EditorView({ open }: { open: OpenDialog }) {
             <Eraser />
           </button>
           <span className="push" />
-          <button title="撤销 Ctrl+Z" disabled={!canUndo} onClick={() => undo()}>
+          <button title="撤销 Ctrl+Z" disabled={canEditAssignOnly ? !memberDraft?.canUndo || memberDraft.saving : !canUndo}
+            onClick={() => canEditAssignOnly ? undoMemberDraft() : undo()}>
             <Undo2 />
           </button>
-          <button title="重做 Ctrl+Y" disabled={!canRedo} onClick={() => undo(true)}>
+          <button title="重做 Ctrl+Y" disabled={canEditAssignOnly ? !memberDraft?.canRedo || memberDraft.saving : !canRedo}
+            onClick={() => canEditAssignOnly ? undoMemberDraft(true) : undo(true)}>
             <Redo2 />
           </button>
-          {!inspect && (
+          {allowFullEdit && !inspect && (
             <button className="inspectToggle" title="行属性与段落工具" aria-label="歌割与工具" onClick={() => setInspect(true)}>
               <PanelRight />
               <span className="inspectToggleLabel">歌割与工具</span>
@@ -546,7 +587,38 @@ export default function EditorView({ open }: { open: OpenDialog }) {
           )}
         </div>
       )}
-      {isPreviewVersion && (
+      {canEditAssignOnly && memberDraft && (
+        <div className="memberAssignBanner">
+          <div className="memberAssignMeta">
+            <strong>正在分词：「{memberDraft.versionName}」</strong>
+            <small role="status">{memberDraft.hasDraft
+              ? memberDraft.savedAt
+                ? `草稿已自动保存 · 共 ${memberDraft.dirtyCount} 处未提交修改 · ${new Date(memberDraft.savedAt).toLocaleTimeString()}`
+                : `无法自动保存到此浏览器 · 共 ${memberDraft.dirtyCount} 处未提交修改，请手动保存`
+              : '仅可编辑成员分配。改动将自动保存为草稿，点击「保存分词」后正式生效。'}</small>
+          </div>
+          <div className="memberAssignActions">
+            {memberDraft.hasDraft && (
+              <>
+                <input className="memberDraftNoteInput" aria-label="草稿备注" maxLength={120}
+                  placeholder="备注（选填，如：调整副歌歌割）" value={memberDraft.note}
+                  disabled={memberDraft.saving} onChange={e => setMemberDraftNote(e.target.value)} />
+                <button type="button" className="primary memberDraftSaveBtn" disabled={!memberDraft.dirtyCount || memberDraft.saving}
+                  onClick={() => void requestMemberDraftSave()}>
+                  {memberDraft.saving ? '保存中…' : '保存分词'}
+                </button>
+                <button type="button" className="border" disabled={memberDraft.saving} onClick={() => {
+                  if (window.confirm('放弃此版本的本地分词草稿？')) discardMemberDraftAction()
+                }}>放弃草稿</button>
+              </>
+            )}
+            {canViewAssignHistory && (
+              <button type="button" className="border" onClick={openAssignHistory}><History />歌割历史</button>
+            )}
+          </div>
+        </div>
+      )}
+      {isPreviewVersion && !canEditAssignOnly && (
         <div className="previewBanner" role="status">
           <span>当前为预览歌割版本「{previewVersionName}」（只读查看）。</span>
           <div className="flex wrap">
@@ -582,7 +654,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
         <div className={'canvas scroll ' + (painting ? 'painting' : '')}>
           <div className="score">
             <header className="scoreHeading">
-              <h2>{isReadOnlyMember ? '歌词浏览' : '歌词编辑'}</h2>
+              <h2>{canEditAssignOnly ? '歌割分词' : isReadOnlyMember ? '歌词浏览' : '歌词编辑'}</h2>
               <small>
                 {song.sections.length} 段 · {linesOf(song).length} 行
               </small>
@@ -611,7 +683,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                 </button>
               )}
             </header>
-            {allowFullEdit && multi && !active?.length && <p>选择合唱成员后，在歌词上拖动上色。</p>}
+            {allowAssignEdit && multi && !active?.length && <p>选择合唱成员后，在歌词上拖动上色。</p>}
             {song.sections.map((s) => (
               <section className="verse" key={s.id} id={'sec-' + s.id}>
                 <header>
@@ -664,7 +736,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                           return
                         }
                         select(l.id)
-                        if (allowTokenClick && part && !selectedQuote(e.currentTarget)) {
+                        if (allowTokenClick && !memberDraft?.saving && part && !selectedQuote(e.currentTarget)) {
                           const clickedToken = l.tokens[Number(part.dataset.token)]
                           if (clickedToken) setEditing({ lineId: l.id, tokenId: clickedToken.id })
                         } else if (isReadOnlyMember && audio.current?.src && l.timestamp !== undefined) {
@@ -820,7 +892,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
       </div>
       {allowTokenClick && currentLine && currentToken && (
         <TokenPopover
-          key={`${currentLine.id}:${currentToken.id}`}
+          key={`${memberDraft?.versionId ?? ''}:${currentLine.id}:${currentToken.id}`}
           line={currentLine}
           token={currentToken}
           close={() => setEditing(undefined)}

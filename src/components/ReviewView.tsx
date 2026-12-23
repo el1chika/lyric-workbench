@@ -110,7 +110,7 @@ export default function ReviewView() {
     currentUser,
     canEditFull,
     canReview,
-    isReadOnlyMember,
+    isMember,
     isReviewer,
     saveCommentAction,
     updateCommentAction,
@@ -138,7 +138,7 @@ export default function ReviewView() {
   const canWriteComments = shared || canReview
   const canToggleStatus = !shared && canReview
   const canMutateComment = (c: ReviewComment) => {
-    if (shared || isReadOnlyMember) return false
+    if (shared || isMember) return false
     if (canEditFull) return true
     if (isReviewer) return Boolean(currentUser?.id && c.authorUserId === currentUser.id)
     return false
@@ -274,7 +274,7 @@ export default function ReviewView() {
   function renderCard(c: ReviewComment, compact = false) {
     const line = findLine(song, c.lineId)
     const targeted = Boolean(c.targetMemberIds?.length)
-    const forMe = isReadOnlyMember && targeted && c.targetMemberIds!.some((id) => myBoundMemberIds.has(id))
+    const forMe = isMember && targeted && c.targetMemberIds!.some((id) => myBoundMemberIds.has(id))
     const canEditThis = canMutateComment(c)
     return (
       <article
@@ -426,7 +426,7 @@ export default function ReviewView() {
           </button>
         </div>
         <RubySwitch value={rubyMode} change={setRubyMode} />
-        {!shared && !isReadOnlyMember && (
+        {!shared && !isMember && (
           <>
             {canEditFull && (
               <label className="upload border">

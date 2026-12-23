@@ -22,7 +22,11 @@ import { fileURLToPath } from 'node:url'
 import kuromoji from 'kuromoji'
 import mammoth from 'mammoth'
 import { openLibrary, validateComment, validateDictionaryEntry, validateGroup, validateLibraryShape, validateSongShape } from './storage.js'
-import { canAccessGroup, canEditSongFull, canEditSongLight, canManageAudio, filterDbForUser, filterSongForUser, openAuth } from './auth.js'
+import {
+  canAccessGroup, canEditAssignOnly, canEditSongFull, canEditSongLight, canManageAssignHistory, canViewAssignHistory,
+  canManageAudio, filterDbForUser, filterSongForUser, openAuth,
+} from './auth.js'
+import { createAssignHistoryStore, diffSummary, extractSongVersionMap, hashAssignments, normalizeAssignments, sameAssignments } from './assignHistory.js'
 import { createAudioStore, isSafeAudioId, MAX_TRACKS, streamAudioFile } from './audio.js'
 
 const __filename = fileURLToPath(import.meta.url)
@@ -46,10 +50,21 @@ try { auth = openAuth(DATA_DIR) } catch (error) {
   throw error
 }
 const audio = createAudioStore(DATA_DIR)
+const assignHistory = createAssignHistoryStore(DATA_DIR)
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 const isManager = (user) => ['super_admin', 'group_admin'].includes(user?.role)
 const forbidden = (res) => res.status(403).json({ error: 'Forbidden' })
 const httpError = (status, message) => Object.assign(new Error(message), { status, publicMessage: message })
+
+function afterAssignmentCommit(action, writeHistory) {
+  // History is independent of the library. A failed history write cannot undo a committed library edit.
+  try {
+    return writeHistory()
+  } catch (error) {
+    console.error(`[assignment history] Failed to ${action}`, error)
+    return undefined
+  }
+}
 
 export function migrateDatabaseFromFile(sourcePath) {
   if (typeof sourcePath !== 'string' || !sourcePath.trim()) {
@@ -218,7 +233,7 @@ app.use('/api', (req, res, next) => {
   if (req.method === 'POST' && /^\/songs\/[^/]+\/audio\/?$/i.test(req.path)) return next()
   const parser = /^\/(?:db|parse-file|songs\/[^/]+|groups(?:\/[^/]+)?|custom-dict)\/?$/i.test(req.path)
     ? largeBody
-    : /^\/llm-structure\/?$/i.test(req.path)
+    : /^\/(?:llm-structure|songs\/[^/]+\/member-assignments)\/?$/i.test(req.path)
       ? mediumBody
       : smallBody
   if (guestComment) return limitComments(req, res, () => parser(req, res, next))
@@ -451,8 +466,15 @@ app.put('/api/db', (req, res) => {
     savedSecret = writeLlmSecret(savedSecret.apiKey, savedSecret.apiKeyEndpoint)
   }
   writeDB(body)
+  for (const song of body.songs) {
+    const stored = storedSongs.get(song.id)
+    if (stored) afterAssignmentCommit('record automatic snapshot', () => assignHistory.recordAutoDiffForSong(stored, song, req.user))
+  }
   const remaining = new Set(body.songs.map((song) => song.id))
-  for (const oldSong of previous.songs) if (!remaining.has(oldSong.id)) audio.deleteSongAudioDir(oldSong.id)
+  for (const oldSong of previous.songs) if (!remaining.has(oldSong.id)) {
+    afterAssignmentCommit('delete song history', () => assignHistory.deleteSongHistory(oldSong.id))
+    audio.deleteSongAudioDir(oldSong.id)
+  }
   const remainingGroups = new Set(body.groups.map((group) => group.id))
   for (const oldGroup of previous.groups) if (oldGroup.id && !remainingGroups.has(oldGroup.id)) clearLlmSecret(groupScope(oldGroup.id))
   const effectiveLlm = {
@@ -492,6 +514,7 @@ app.put('/api/songs/:id', (req, res) => {
   if (idx >= 0) db.songs[idx] = song
   else db.songs.push(song)
   writeDB(db)
+  if (stored) afterAssignmentCommit('record automatic snapshot', () => assignHistory.recordAutoDiffForSong(stored, song, req.user))
   res.json({ ok: true, rev: db.rev, song, added })
 })
 
@@ -506,7 +529,10 @@ app.delete('/api/songs/:id', (req, res) => {
   db.rev++
   db.songs = db.songs.filter((s) => s.id !== req.params.id)
   writeDB(db)
-  if (song) audio.deleteSongAudioDir(song.id)
+  if (song) {
+    afterAssignmentCommit('delete song history', () => assignHistory.deleteSongHistory(song.id))
+    audio.deleteSongAudioDir(song.id)
+  }
   res.json({ ok: true, rev: db.rev })
 })
 
@@ -528,6 +554,97 @@ function commitLibrary(db) {
   writeDB(db)
   return db.rev
 }
+
+app.patch('/api/songs/:id/member-assignments', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, (user, row) => canEditAssignOnly(user, row) || canEditSongFull(user, row))
+  const { assignments, note, versionId, baseVersionUpdatedAt, baseAssignmentsHash, force } = req.body ?? {}
+  if (!isRecord(req.body) || !isRecord(assignments) || Object.getPrototypeOf(assignments) !== Object.prototype ||
+    [versionId, baseVersionUpdatedAt, baseAssignmentsHash].some((value) => value !== undefined && typeof value !== 'string') ||
+    (note !== undefined && (typeof note !== 'string' || note.length > 120)) ||
+    (force !== undefined && typeof force !== 'boolean')) throw httpError(400, 'Invalid assignments')
+
+  const entries = Object.entries(assignments)
+  if (entries.some(([, members]) => !Array.isArray(members) || !members.every((id) => typeof id === 'string') ||
+    (members.includes('ALL') && members.some((id) => id !== 'ALL')))) throw httpError(400, 'Invalid assignments')
+
+  const versions = extractSongVersionMap(song)
+  const current = versionId === undefined ? versions.get(song.activeAssignVersionId) ?? versions.values().next().value : versions.get(versionId)
+  if (!current) throw httpError(404, 'Assignment version not found')
+  const conflict = () => res.status(409).json({
+    error: '该版本的歌割在你编辑期间已被他人更新', code: 'ASSIGN_CONFLICT', rev: db.rev, song: filterSongForUser(song, req.user),
+  })
+  const normalized = normalizeAssignments(assignments)
+  const timestampChanged = baseVersionUpdatedAt !== undefined && current.updatedAt !== baseVersionUpdatedAt
+  if (!force && (baseAssignmentsHash !== undefined ? baseAssignmentsHash !== hashAssignments(current.assignments) :
+    timestampChanged && !sameAssignments(current.assignments, normalized))) return conflict()
+
+  const tokens = song.sections.flatMap(({ lines }) => lines.flatMap(({ tokens }) => tokens))
+  const tokenIds = new Set(tokens.map(({ id }) => id))
+  const memberIds = new Set(['ALL', ...song.members.map(({ id }) => id)])
+  if (!force && entries.some(([id, members]) => !tokenIds.has(id) || members.some((memberId) => !memberIds.has(memberId)))) {
+    // Removing an unassigned token/member can leave the assignment hash unchanged.
+    if (timestampChanged) return conflict()
+    throw httpError(400, 'Invalid assignment token or member ID')
+  }
+  const next = force ? normalizeAssignments(Object.fromEntries(entries.filter(([id]) => tokenIds.has(id))
+    .map(([id, members]) => [id, members.filter((memberId) => memberIds.has(memberId))]))) : normalized
+  const { changedCount } = diffSummary(current.assignments, next)
+  if (!changedCount) {
+    return res.json({ ok: true, rev: db.rev, song: filterSongForUser(song, req.user), versionId: current.id, versionName: current.name, changedCount })
+  }
+
+  const prevSong = structuredClone(song)
+  if (!song.assignVersions?.length) {
+    const marks = normalizeAssignments(Object.fromEntries(tokens.map(({ id, marks }) => [id, marks])))
+    song.assignVersions = [{ ...current, marks, createdAt: song.createdAt }]
+    song.activeAssignVersionId = current.id
+  }
+  const target = song.assignVersions.find(({ id }) => id === current.id)
+  target.assignments = next
+  target.updatedAt = touchSong(song)
+  if (target.id === song.activeAssignVersionId) {
+    for (const token of tokens) token.assign = Object.hasOwn(next, token.id) ? next[token.id] : undefined
+  }
+  const rev = commitLibrary(db)
+  const result = afterAssignmentCommit('record assignment save', () => assignHistory.recordMemberAssignmentSave(prevSong, song, target.id, req.user, note))
+  res.json({ ok: true, rev, song: filterSongForUser(song, req.user), versionId: target.id, versionName: target.name, changedCount, snapshot: result?.snapshot })
+})
+
+app.get('/api/songs/:id/assign-history', (req, res) => {
+  const song = getScopedSong(readDB(), req.params.id, req.user, canViewAssignHistory)
+  const { versionId } = req.query
+  if (versionId !== undefined && typeof versionId !== 'string') throw httpError(400, 'Invalid assignment version ID')
+  res.json({ snapshots: assignHistory.listHistory(song.id, versionId), canManage: canManageAssignHistory(req.user, song) })
+})
+
+app.post('/api/songs/:id/assign-history/snapshots', (req, res) => {
+  const song = getScopedSong(readDB(), req.params.id, req.user, canManageAssignHistory)
+  const { versionId, label } = req.body ?? {}
+  if (!isRecord(req.body) || (versionId !== undefined && typeof versionId !== 'string')) throw httpError(400, 'Invalid assignment snapshot')
+  const snapshot = assignHistory.createManualSnapshot(song, versionId, label, req.user)
+  res.status(201).json({ ok: true, snapshot })
+})
+
+app.post('/api/songs/:id/assign-history/:snapshotId/restore', (req, res) => {
+  const db = readDB()
+  const song = getScopedSong(db, req.params.id, req.user, canManageAssignHistory)
+  const { targetVersionId } = req.body ?? {}
+  if ((req.body !== undefined && !isRecord(req.body)) || (targetVersionId !== undefined && typeof targetVersionId !== 'string')) {
+    throw httpError(400, 'Invalid assignment version ID')
+  }
+  const { result, persist } = assignHistory.prepareRestoreSnapshot(song, req.params.snapshotId, req.user, targetVersionId)
+  touchSong(song)
+  const rev = commitLibrary(db)
+  afterAssignmentCommit('record restored snapshot', persist)
+  res.json({ ok: true, rev, song: filterSongForUser(song, req.user), ...result })
+})
+
+app.delete('/api/songs/:id/assign-history/:snapshotId', (req, res) => {
+  const song = getScopedSong(readDB(), req.params.id, req.user, canManageAssignHistory)
+  assignHistory.deleteSnapshot(song.id, req.params.snapshotId)
+  res.json({ ok: true })
+})
 
 function groupPayload(input, id, previous) {
   const fields = input?.group ?? input
@@ -570,11 +687,23 @@ function syncGroupSongs(db, group) {
   const songs = db.songs.filter((song) => song.groupId === group.id)
   for (const song of songs) {
     song.members = group.members
+    const updatedAt = touchSong(song)
+    let liveAssignmentsChanged = false
     for (const section of song.sections) for (const line of section.lines) for (const token of line.tokens) {
-      if (token.assign) token.assign = pruneAssignments(token.assign)
+      if (token.assign) {
+        const next = pruneAssignments(token.assign)
+        if (next.length !== token.assign.length) liveAssignmentsChanged = true
+        token.assign = next
+      }
     }
     for (const version of song.assignVersions ?? []) {
-      version.assignments = Object.fromEntries(Object.entries(version.assignments).map(([id, value]) => [id, pruneAssignments(value)]))
+      let assignmentsChanged = false
+      version.assignments = Object.fromEntries(Object.entries(version.assignments).map(([id, value]) => {
+        const next = pruneAssignments(value)
+        if (next.length !== value.length) assignmentsChanged = true
+        return [id, next]
+      }))
+      if (version.id === song.activeAssignVersionId ? liveAssignmentsChanged : assignmentsChanged) version.updatedAt = updatedAt
     }
     // An empty recipient list means public. Never turn a formerly private comment public.
     song.comments = song.comments.filter((comment) => {
@@ -582,7 +711,6 @@ function syncGroupSongs(db, group) {
       comment.targetMemberIds = comment.targetMemberIds.filter((id) => members.has(id))
       return comment.targetMemberIds.length > 0
     })
-    touchSong(song)
   }
   return songs
 }
@@ -595,8 +723,14 @@ app.put('/api/groups/:id', (req, res) => {
   if (index < 0) throw httpError(404, 'Group not found')
   const group = groupPayload(req.body, id, db.groups[index])
   db.groups[index] = group
-  const songs = req.body?.syncSongs === true ? syncGroupSongs(db, group) : undefined
-  res.json({ ok: true, rev: commitLibrary(db), group: projectGroup(group, db), songs })
+  const previousSongs = req.body?.syncSongs === true ?
+    new Map(db.songs.filter((song) => song.groupId === id).map((song) => [song.id, structuredClone(song)])) : undefined
+  const songs = previousSongs ? syncGroupSongs(db, group) : undefined
+  const rev = commitLibrary(db)
+  for (const song of songs ?? []) {
+    afterAssignmentCommit('record group sync snapshot', () => assignHistory.recordAutoDiffForSong(previousSongs.get(song.id), song, req.user))
+  }
+  res.json({ ok: true, rev, group: projectGroup(group, db), songs })
 })
 
 app.delete('/api/groups/:id', (req, res) => {
@@ -609,7 +743,10 @@ app.delete('/api/groups/:id', (req, res) => {
   db.songs = db.songs.filter((song) => song.groupId !== id)
   const rev = commitLibrary(db)
   clearLlmSecret(groupScope(id))
-  for (const song of removed) audio.deleteSongAudioDir(song.id)
+  for (const song of removed) {
+    afterAssignmentCommit('delete song history', () => assignHistory.deleteSongHistory(song.id))
+    audio.deleteSongAudioDir(song.id)
+  }
   res.json({ ok: true, rev })
 })
 

@@ -1,4 +1,5 @@
 import type {
+  AssignHistorySnapshot,
   AudioTrack,
   AuthUser,
   CustomDictEntry,
@@ -21,6 +22,11 @@ let adminToken = ''
 export class LibraryError extends Error {}
 export class AdminRequired extends Error {}
 export class ConflictError extends Error {}
+export class AssignConflictError extends ConflictError {
+  constructor(message: string, public song?: Song, public rev?: number) {
+    super(message)
+  }
+}
 
 export function setAdminToken(value: string) {
   adminToken = value
@@ -141,6 +147,7 @@ export async function createUser(payload: {
   role: UserRole
   groupIds: string[]
   memberBindings?: MemberBinding[]
+  canAssignLyrics?: boolean
 }): Promise<AuthUser> {
   const res = await adminFetch('/api/users', {
     method: 'POST',
@@ -160,6 +167,7 @@ export async function updateUser(
     role?: UserRole
     groupIds?: string[]
     memberBindings?: MemberBinding[]
+    canAssignLyrics?: boolean
     disabled?: boolean
     password?: string
   }
@@ -182,6 +190,65 @@ export async function deleteUser(id: string): Promise<void> {
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(data.error || '删除用户失败')
+}
+
+function assignApiPath(songId: string) {
+  return `/api/songs/${encodeURIComponent(songId)}`
+}
+
+async function assignApi<T>(path: string, method: 'GET' | 'PATCH' | 'POST' | 'DELETE', error: string, payload?: object): Promise<T> {
+  const res = await adminFetch(path, {
+    method,
+    signal: AbortSignal.timeout(15000),
+    ...(method === 'GET' ? { cache: 'no-store' as const } : {}),
+    ...(payload === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (res.status === 409 && method === 'PATCH') {
+    throw new AssignConflictError(data.error || '歌割版本已更新', data.song, data.rev)
+  }
+  if (!res.ok) throw new Error(data.error || error)
+  return data as T
+}
+
+export function saveMemberAssignmentsApi(songId: string, payload: {
+  versionId?: string
+  assignments: Record<string, string[]>
+  note?: string
+  baseVersionUpdatedAt?: string
+  baseAssignmentsHash?: string
+  force?: boolean
+}) {
+  return assignApi<{
+    ok: true; rev: number; song: Song; versionId: string; versionName: string
+    changedCount: number; snapshot?: AssignHistorySnapshot
+  }>(`${assignApiPath(songId)}/member-assignments`, 'PATCH', '保存分词失败', payload)
+}
+
+export function fetchAssignHistoryApi(songId: string, versionId?: string) {
+  const query = versionId ? `?versionId=${encodeURIComponent(versionId)}` : ''
+  return assignApi<{ snapshots: AssignHistorySnapshot[]; canManage: boolean }>(
+    `${assignApiPath(songId)}/assign-history${query}`, 'GET', '读取歌割历史失败',
+  )
+}
+
+export function createAssignSnapshotApi(songId: string, payload: { versionId?: string; label: string }) {
+  return assignApi<{ ok: true; snapshot: AssignHistorySnapshot }>(
+    `${assignApiPath(songId)}/assign-history/snapshots`, 'POST', '创建歌割快照失败', payload,
+  )
+}
+
+export function restoreAssignSnapshotApi(songId: string, snapshotId: string, payload: { targetVersionId?: string } = {}) {
+  return assignApi<{
+    ok: true; rev: number; song: Song; snapshot: AssignHistorySnapshot
+    appliedTokens: number; skippedTokens: number; targetVersionId: string; targetVersionName: string
+  }>(`${assignApiPath(songId)}/assign-history/${encodeURIComponent(snapshotId)}/restore`, 'POST', '恢复歌割快照失败', payload)
+}
+
+export function deleteAssignSnapshotApi(songId: string, snapshotId: string) {
+  return assignApi<{ ok: true }>(
+    `${assignApiPath(songId)}/assign-history/${encodeURIComponent(snapshotId)}`, 'DELETE', '删除歌割快照失败',
+  )
 }
 
 export async function serverLibrary(): Promise<WorkbenchDB> {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { exportFullBackup } from './lib/export'
 import { Studio, editable, useWindowKey, type CommentDraft } from './components/ui'
 import Sidebar from './components/Sidebar'
@@ -139,6 +139,10 @@ export default function App() {
   const nextLine = lines[index + 1]
   const [stamped, setStamped] = useState({ id: '', seq: 0 })
 
+  const workspaceTarget = JSON.stringify([lib.currentUser?.id, rawSong.id, lib.memberDraft?.versionId])
+  const workspaceTargetRef = useRef(workspaceTarget)
+  useLayoutEffect(() => { workspaceTargetRef.current = workspaceTarget }, [workspaceTarget])
+
   const lastUserIdRef = useRef<string | undefined>(undefined)
   useEffect(() => {
     if (!lib.ready || shared) return
@@ -229,16 +233,57 @@ export default function App() {
     if (!shared && !lib.canReview) return
     open({ type: 'comment', draft })
   }
+  async function openAssignHistory() {
+    if (!lib.canViewAssignHistory) return
+    if (lib.canEditFull && !(await lib.flush())) return notify('请先连接服务器并保存当前修改')
+    if (workspaceTargetRef.current === workspaceTarget) open({ type: 'assign-history' })
+  }
+  async function requestMemberDraftSave() {
+    if (!lib.memberDraft?.dirtyCount || lib.memberDraft.saving) return
+    try {
+      let result = await lib.saveMemberDraftAction()
+      if (workspaceTargetRef.current !== workspaceTarget) return
+      if ('conflict' in result) {
+        const { message, serverSong, serverRev } = result
+        if (window.confirm(`${message}\n\n用本地草稿覆盖服务器上的此歌割版本？已移除的词元和成员不会恢复。`)) {
+          if (serverSong) lib.applySongFromServer(serverSong, serverRev)
+          result = await lib.saveMemberDraftAction(true)
+          if (workspaceTargetRef.current !== workspaceTarget) return
+          if ('conflict' in result) return notify('歌割仍有冲突，本地草稿已保留')
+        } else {
+          if (serverSong && window.confirm('放弃本地草稿并查看服务器最新版本？选择取消可保留草稿。')) {
+            lib.discardMemberDraftAction()
+            lib.applySongFromServer(serverSong, serverRev)
+            return notify('已放弃草稿并载入服务器版本')
+          }
+          return notify('未覆盖服务器版本，本地草稿已保留')
+        }
+      }
+      if (result.ok) notify(`已保存分词 · ${result.changedCount} 处修改`)
+    } catch (err) {
+      if (workspaceTargetRef.current === workspaceTarget) notify((err as Error).message || '保存分词失败')
+    }
+  }
   useWindowKey((e) => {
-    if (!ready || lib.conflict) return
-    if (shared || editable(e.target) || document.querySelector('dialog[open]')) return
-    if ((e.ctrlKey || e.metaKey) && ['z', 'y', 's'].includes(e.key.toLowerCase())) {
-      if (e.key.toLowerCase() === 's') {
+    if (!ready || lib.conflict || shared || document.querySelector('dialog[open]')) return
+    const shortcut = e.ctrlKey || e.metaKey
+    const key = e.key.toLowerCase()
+    if (shortcut && key === 's' && lib.canEditAssignOnly) {
+      e.preventDefault()
+      if (!e.repeat && lib.memberDraft?.dirtyCount) void requestMemberDraftSave()
+      return
+    }
+    if (editable(e.target)) return
+    if (shortcut && ['z', 'y', 's'].includes(key)) {
+      if (key === 's') {
         e.preventDefault()
         if (lib.canEditFull) void lib.flush()
+      } else if (lib.canEditAssignOnly) {
+        e.preventDefault()
+        lib.undoMemberDraft(key === 'y' || e.shiftKey)
       } else if (lib.canEditFull && !lib.isPreviewVersion) {
         e.preventDefault()
-        undo(e.shiftKey || e.key.toLowerCase() === 'y')
+        undo(e.shiftKey || key === 'y')
       }
     }
     if ((mode === 'edit' || mode === 'booth') && selected && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
@@ -377,6 +422,7 @@ export default function App() {
     openSettings: () => open({ type: 'settings' }),
     openGroup: (id: string) => open({ type: 'group', id }),
     openVersions: () => open({ type: 'versions' }),
+    openAssignHistory: () => void openAssignHistory(),
     openAudioTracks: () => open({ type: 'audio' }),
     openUsers: () => open({ type: 'users' }),
     openPassword: () => open({ type: 'password' }),
@@ -385,8 +431,13 @@ export default function App() {
     isSuperAdmin: lib.isSuperAdmin,
     isGroupAdmin: lib.isGroupAdmin,
     isReviewer: lib.isReviewer,
+    isMember: lib.isMember,
     isReadOnlyMember: lib.isReadOnlyMember,
     canEditFull: lib.canEditFull,
+    canEditAssignOnly: lib.canEditAssignOnly,
+    canEditAssign: lib.canEditAssign,
+    canViewAssignHistory: lib.canViewAssignHistory,
+    canManageAssignHistory: lib.canManageAssignHistory,
     canEditLight: lib.canEditLight,
     canReview: lib.canReview,
     canManageAudio: lib.canManageAudio,
@@ -398,6 +449,14 @@ export default function App() {
     viewAssignVersionId: lib.viewAssignVersionId,
     setViewAssignVersionId: lib.setViewAssignVersionId,
     isPreviewVersion: lib.isPreviewVersion,
+    memberDraft: lib.memberDraft,
+    updateMemberDraftAssignments: lib.updateMemberDraftAssignments,
+    setMemberDraftNote: lib.setMemberDraftNote,
+    saveMemberDraftAction: lib.saveMemberDraftAction,
+    requestMemberDraftSave,
+    discardMemberDraftAction: lib.discardMemberDraftAction,
+    undoMemberDraft: lib.undoMemberDraft,
+    applySongFromServer: lib.applySongFromServer,
     saveCommentAction: lib.saveCommentAction,
     updateCommentAction: lib.updateCommentAction,
     deleteCommentAction: lib.deleteCommentAction,
