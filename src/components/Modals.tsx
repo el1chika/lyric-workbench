@@ -1855,7 +1855,7 @@ function CommentEditor({
         </select>
       </Field>
       {!shared && song.members.length > 0 && (
-        <Field label="目标成员（不选则全员可见；选中后仅对应成员与管理员/审阅可见）">
+        <Field group label="目标成员（不选则全员可见；选中后仅对应成员与管理员/审阅可见）">
           <div className="memberTargetPicker">
             <button
               type="button"
@@ -2615,6 +2615,7 @@ function UserManagerModal({ close }: Close) {
           </div>
           {role !== 'super_admin' && (
             <Field
+              group
               label={
                 role === 'reviewer' && isSuperAdmin
                   ? '所属团体（审阅不选代表可访问全部团体）'
@@ -2634,13 +2635,13 @@ function UserManagerModal({ close }: Close) {
             </Field>
           )}
           {role === 'member' && (
-            <Field label="歌割分词权限">
+            <Field group label="歌割分词权限">
               <CheckBox label="允许编辑歌割（仅限成员分配，无删除权限）" on={canAssignLyrics} change={setCanAssignLyrics} />
               <small>开启后，该成员可为所属团体歌曲涂色分配成员（自动保存草稿，手动保存生效），不可修改原文、演唱记号或执行任何删除操作。</small>
             </Field>
           )}
           {role === 'member' && groupIds.length > 0 && (
-            <Field label="绑定团体成员（决定该账号可见的定向私密录音意见）">
+            <Field group label="绑定团体成员（决定该账号可见的定向私密录音意见）">
               <div className="bindingPicker">
                 {groupIds.map((gid) => {
                   const g = manageableGroups.find((x) => x.id === gid)

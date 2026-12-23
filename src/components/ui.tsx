@@ -216,7 +216,23 @@ export function Modal({
     </ModalBusyContext.Provider>
   )
 }
-export function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({
+  label,
+  children,
+  group = false,
+}: {
+  label: string
+  children: ReactNode
+  group?: boolean
+}) {
+  if (group) {
+    return (
+      <div className="field" role="group" aria-label={label}>
+        <span>{label}</span>
+        {children}
+      </div>
+    )
+  }
   return (
     <label className="field">
       <span>{label}</span>
