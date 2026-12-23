@@ -32,8 +32,15 @@ import type {
   ReviewComment,
   SectionKind,
   Song,
+  SongLanguage,
   UserRole,
 } from '../types'
+import {
+  SONG_LANGUAGE_LABELS,
+  SONG_LANGUAGE_SHORT,
+  detectSongLanguage,
+  songHtmlLang,
+} from '../lib/language'
 import {
   findLine,
   linesOf,
@@ -183,6 +190,9 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
   const [title, name] = useState(''),
     [source, lyrics] = useState(''),
     [translation, cn] = useState('')
+  const [langChoice, setLangChoice] = useState<'auto' | SongLanguage>('auto')
+  const detectedLanguage = detectSongLanguage(source)
+  const effectiveLanguage: SongLanguage = langChoice === 'auto' ? detectedLanguage : langChoice
   const [error, fail] = useState(''),
     [loading, load] = useState(false)
   const [structuring, setStructuring] = useState(false)
@@ -282,16 +292,19 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
         }))
         .filter((s) => s.lines.length > 0)
       if (!cleaned.length) throw new Error('整理方案中没有有效歌词行')
-      const tokenMap = await tokenizeProposalLines(cleaned, null, db.customDict, tokenizeLines)
+      const tokenMap = await tokenizeProposalLines(cleaned, null, db.customDict, (rows, dict) =>
+        tokenizeLines(rows, dict, effectiveLanguage)
+      )
       sections = buildSectionsFromProposal(cleaned, tokenMap)
     } else {
-      sections = await importSections(source, translation, db.customDict)
+      sections = await importSections(source, translation, db.customDict, effectiveLanguage)
     }
     const item: Song = {
       id: uid(),
       title: title.trim(),
       groupId: g.id,
       subtitle: g.name,
+      language: effectiveLanguage,
       sections,
       members: structuredClone(g.members),
       comments: [],
@@ -311,6 +324,18 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
           <input autoFocus placeholder="输入歌名" value={title} onChange={(e) => name(e.target.value)} />
         </Field>
         <Groups value={group} set={setGroup} />
+        <Field label="歌词语言">
+          <select value={langChoice} onChange={(e) => setLangChoice(e.target.value as 'auto' | SongLanguage)}>
+            <option value="auto">
+              {source.trim() ? `自动识别（${SONG_LANGUAGE_SHORT[detectedLanguage]}）` : '自动识别'}
+            </option>
+            {(Object.keys(SONG_LANGUAGE_LABELS) as SongLanguage[]).map((code) => (
+              <option key={code} value={code}>
+                {SONG_LANGUAGE_LABELS[code]}
+              </option>
+            ))}
+          </select>
+        </Field>
       </div>
       <div className="flex wrap">
         <label className="upload border">
@@ -381,7 +406,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
         <div className="fields">
           <Field label="原文 · 留空可创建空白歌曲">
             <textarea
-              lang="ja"
+              lang={songHtmlLang(effectiveLanguage)}
               rows={proposal ? 7 : 11}
               placeholder={'【Aメロ】\n新しい季節は青春だ\n\n【サビ】\n走れ 未来へ'}
               value={source}
@@ -421,28 +446,59 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
       <Actions
         save={save}
         close={close}
-        label={proposal ? '应用方案并导入' : source.trim() ? '导入并注音' : '创建歌曲'}
+        label={
+          proposal
+            ? '应用方案并导入'
+            : source.trim()
+              ? effectiveLanguage === 'zh'
+                ? '导入（单字切分）'
+                : effectiveLanguage === 'en'
+                  ? '导入（按词切分）'
+                  : '导入并注音'
+              : '创建歌曲'
+        }
         disabled={!title.trim() || loading || structuring}
       />
     </Modal>
   )
 }
 function Metadata({ close }: Close) {
-  const { song, db, change } = useStudio()
+  const { rawSong: song, db, change, notify } = useStudio()
   const [s, set] = useState(song)
-  function save() {
+  const initialLang: SongLanguage = song.language || 'ja'
+  const nextLang: SongLanguage = s.language || 'ja'
+  const languageChanged = nextLang !== initialLang
+  const [retokenizeOnChange, setRetokenizeOnChange] = useState(true)
+  async function save() {
     if (song.groupId !== s.groupId && !confirm('更换团体将清除不匹配的成员歌割，继续吗？')) return
+    let freshParts: Array<Array<{ surface: string; reading?: string; romaji?: string; hasKanji?: boolean }>> | undefined
+    const rows = linesOf(song)
+    if (languageChanged && retokenizeOnChange && rows.length > 0) {
+      freshParts = await tokenizeLines(rows.map(textOf), db.customDict, nextLang)
+    }
     change((item) => {
       Object.assign(item, {
         title: s.title.trim(),
         subtitle: s.subtitle,
         version: s.version,
+        language: nextLang,
         bpm: s.bpm,
         musicalKey: s.musicalKey,
         groupId: s.groupId,
       })
       if (song.groupId !== s.groupId) usePreset(item, db.groups.find((g) => g.id === s.groupId)!.members)
+      if (freshParts) {
+        rows.forEach((r, i) => {
+          const current = findLine(item, r.id)
+          if (current && textOf(current) === textOf(r) && freshParts?.[i]) {
+            retokenize(current, freshParts[i], true, item)
+          }
+        })
+      }
     })
+    if (freshParts) {
+      notify(`已切换为「${SONG_LANGUAGE_LABELS[nextLang]}」并重新分词`)
+    }
     close()
   }
   return (
@@ -457,6 +513,18 @@ function Metadata({ close }: Close) {
         </Field>
       </div>
       <div className="fields">
+        <Field label="歌词语言">
+          <select
+            value={nextLang}
+            onChange={(e) => set({ ...s, language: e.target.value as SongLanguage })}
+          >
+            {(Object.keys(SONG_LANGUAGE_LABELS) as SongLanguage[]).map((code) => (
+              <option key={code} value={code}>
+                {SONG_LANGUAGE_LABELS[code]}
+              </option>
+            ))}
+          </select>
+        </Field>
         <Field label="BPM">
           <input
             type="number"
@@ -472,6 +540,19 @@ function Metadata({ close }: Close) {
           <input value={s.version || ''} onChange={(e) => set({ ...s, version: e.target.value })} />
         </Field>
       </div>
+      {languageChanged && linesOf(song).length > 0 && (
+        <CheckBox
+          label={
+            nextLang === 'zh'
+              ? '保存时同步按单字重新切分并清理日语假名（保留歌割与时间码）'
+              : nextLang === 'en'
+                ? '保存时同步按英文重新切分并清理假名（保留歌割与时间码）'
+                : '保存时同步按日文重新分词并标注假名（保留歌割与时间码）'
+          }
+          on={retokenizeOnChange}
+          change={setRetokenizeOnChange}
+        />
+      )}
       <Actions close={close} save={save} disabled={!s.title.trim() || (!!s.bpm && s.bpm < 0)} />
     </Modal>
   )
@@ -911,7 +992,7 @@ function SectionEditor({ close, section }: Close & { section?: LyricSection }) {
   )
 }
 function LineEditor({ close, section, line }: Close & { section: LyricSection; line?: LyricLine }) {
-  const { change, db, jump, audio } = useStudio()
+  const { song, change, db, jump, audio } = useStudio()
   const [l, set] = useState<LyricLine>(() => line || { id: uid(), code: '', tokens: [] })
   const [text, edit] = useState(textOf(l))
   const [time, stamp] = useState(l.timestamp !== undefined ? formatLrcTime(l.timestamp).slice(1, -1) : '')
@@ -924,7 +1005,7 @@ function LineEditor({ close, section, line }: Close & { section: LyricSection; l
           : parseTime(time),
     }
     if (text !== textOf(l)) {
-      const [fresh] = await tokenizeLines([text], db.customDict)
+      const [fresh] = await tokenizeLines([text], db.customDict, song.language)
       retokenize(next, fresh, true)
     }
     change((s) => {
@@ -939,7 +1020,7 @@ function LineEditor({ close, section, line }: Close & { section: LyricSection; l
   return (
     <Modal title={section.code + ' · ' + (line ? '编辑行' : '添加行')} close={close}>
       <Field label="歌词原文">
-        <input lang="ja" value={text} onChange={(e) => edit(e.target.value)} />
+        <input lang={songHtmlLang(song.language)} value={text} onChange={(e) => edit(e.target.value)} />
       </Field>
       <Field label="中文对照">
         <input value={l.translation || ''} onChange={(e) => set({ ...l, translation: e.target.value })} />

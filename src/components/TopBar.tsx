@@ -23,6 +23,7 @@ import type { WorkspaceMode } from '../types'
 import type { OpenDialog } from './Modals'
 import { shareUrl, updateShare } from '../lib/api'
 import { ensureAssignVersions } from '../lib/assignVersions'
+import { SONG_LANGUAGE_SHORT } from '../lib/language'
 import { now, uid } from '../lib/song'
 
 const tabs = [
@@ -202,7 +203,13 @@ export default function TopBar({
     }
   }
 
-  const metaLine = [group?.name, song.bpm && song.bpm + ' BPM', song.musicalKey, song.version]
+  const metaLine = [
+    group?.name,
+    song.language && song.language !== 'ja' ? SONG_LANGUAGE_SHORT[song.language] : undefined,
+    song.bpm && song.bpm + ' BPM',
+    song.musicalKey,
+    song.version,
+  ]
     .filter(Boolean)
     .join(' · ')
 

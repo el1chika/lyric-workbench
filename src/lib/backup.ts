@@ -1,4 +1,4 @@
-import type { AssignVersion, CustomDictEntry, GroupPreset, Member, Song, VocalMark, WorkbenchDB } from '../types'
+import type { AssignVersion, CustomDictEntry, GroupPreset, Member, Song, SongLanguage, VocalMark, WorkbenchDB } from '../types'
 
 function check(ok: unknown, message: string): asserts ok {
   if (!ok) throw Error(message)
@@ -115,6 +115,7 @@ const readAssignVersions = list(fields<AssignVersion>({
 }))
 const songFields = {
   id: required, groupId: required, title: required, subtitle: optText, version: optText,
+  language: optional(oneOf<SongLanguage>('ja', 'zh', 'en')),
   bpm: optional(number), musicalKey: optText, notes: optText, order: optional(number),
   members: readMembers,
   sections: list(fields<Song['sections'][number]>({

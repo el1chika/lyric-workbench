@@ -121,6 +121,11 @@
   font-style: italic;
   line-height: 1.5;
 }
+.sheetPaper .jp.zh {
+  font-family: 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Noto Sans SC',
+    'Hiragino Sans GB', system-ui, sans-serif;
+  line-height: 1.75;
+}
 .sheetPaper ruby {
   ruby-align: center;
   ruby-position: over;

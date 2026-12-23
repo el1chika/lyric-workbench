@@ -275,6 +275,7 @@ export default function SheetExportView() {
                               line={l}
                               members={song.members}
                               options={o}
+                              language={song.language}
                               badges={
                                 comments &&
                                 song.comments.map((c, j) =>

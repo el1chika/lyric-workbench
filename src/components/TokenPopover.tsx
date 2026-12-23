@@ -4,6 +4,7 @@ import { useStudio, Field, CheckBox, Modal, Actions } from './ui'
 import type { LyricLine, Token, VocalMark } from '../types'
 import { VOCAL_MARK_LABELS } from '../lib/export'
 import { containsKanji, tokenRomaji } from '../lib/kana'
+import { songHtmlLang } from '../lib/language'
 import { sameAssign } from '../lib/assign'
 import { findLine, linesOf, remember, mergeTokensWithRemap, splitTokenWithRemap } from '../lib/song'
 import { syncActiveVersionFromTokens } from '../lib/assignVersions'
@@ -169,16 +170,16 @@ function FullTokenPopover({ line, token, close }: TokenPopoverProps) {
       <div className="fields">
         <Field label="原文">
           <input
-            lang="ja"
+            lang={songHtmlLang(song.language)}
             value={t.surface}
             readOnly={isReviewer}
             disabled={isReviewer}
             onChange={(e) => set({ ...t, surface: e.target.value })}
           />
         </Field>
-        <Field label="读音（含送假名）">
+        <Field label={song.language === 'zh' ? '注音 / 粤拼（可选）' : '读音（含送假名）'}>
           <input
-            lang="ja"
+            lang={song.language === 'zh' ? 'zh-Latn' : 'ja'}
             value={t.reading || ''}
             onChange={(e) => set({ ...t, reading: e.target.value, romaji: undefined })}
           />

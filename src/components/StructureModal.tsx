@@ -390,7 +390,9 @@ export function StructureModal({ close }: { close: () => void }) {
 
     setApplying(true)
     try {
-      const tokenMap = await tokenizeProposalLines(cleaned, song, db.customDict, tokenizeLines)
+      const tokenMap = await tokenizeProposalLines(cleaned, song, db.customDict, (rows, dict) =>
+        tokenizeLines(rows, dict, song.language)
+      )
       if (!mountedRef.current) return
       change((draft) => {
         if (draft.id !== targetSongId) return

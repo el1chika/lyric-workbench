@@ -9,6 +9,7 @@ let structMod
 let apiMod
 let versionMod
 let exportMod
+let langMod
 
 before(async () => {
   vite = await viteServer({
@@ -21,6 +22,7 @@ before(async () => {
   apiMod = await vite.ssrLoadModule('/src/lib/api.ts')
   versionMod = await vite.ssrLoadModule('/src/lib/assignVersions.ts')
   exportMod = await vite.ssrLoadModule('/src/lib/export.ts')
+  langMod = await vite.ssrLoadModule('/src/lib/language.ts')
 })
 
 after(async () => {
@@ -740,4 +742,55 @@ test('structure: 支持带子编号的段落头（如 [1A-1] / [1A-2] / [2C\'] /
       ]
     )
   }
+})
+
+test('language.ts: 自动识别中/日/英歌词，中文单字重切清理误标假名并保留全版本歌割与标记', () => {
+  const { detectSongLanguage, tokenizeNonJapaneseLine } = langMod
+  const { retokenize } = songMod
+  const { ensureAssignVersions, createAssignVersion } = versionMod
+
+  assert.equal(detectSongLanguage('【サビ】\n只想沉迷在仅属于你的\n一首恋音☆浪漫曲\n制造心跳加速的回忆'), 'zh')
+  assert.equal(detectSongLanguage('[1A]\n新しい季節は青春だ\n走れ未来へ'), 'ja')
+  assert.equal(detectSongLanguage('[1A]\nShine bright tonight\nNever let go'), 'en')
+
+  const song = makeSong([
+    {
+      id: 'sec1', code: '1A', label: 'Verse 1', kind: 'verse', column: 1,
+      lines: [
+        {
+          id: 'l1', code: 'L01',
+          tokens: [
+            { id: 't1', surface: '制造', reading: 'せいみやつこ', hasKanji: true, assign: ['A'], marks: ['emphasis'] },
+            { id: 't2', surface: '回忆', reading: 'かいおく', hasKanji: true, assign: ['B'], marks: ['breath'] },
+          ],
+        },
+      ],
+    },
+  ])
+  const [v1] = ensureAssignVersions(song)
+  const v2 = createAssignVersion(song, '第二版', 'clone')
+  v2.assignments.t1 = ['C']
+  v2.assignments.t2 = ['A']
+
+  const fresh = tokenizeNonJapaneseLine('制造回忆')
+  assert.deepEqual(fresh.map((t) => t.surface), ['制', '造', '回', '忆'])
+  assert.ok(fresh.every((t) => t.reading === undefined))
+
+  const line = song.sections[0].lines[0]
+  retokenize(line, fresh, true, song)
+  assert.deepEqual(line.tokens.map((t) => [t.surface, t.reading, t.assign, t.marks]), [
+    ['制', undefined, ['A'], undefined],
+    ['造', undefined, ['A'], ['emphasis']],
+    ['回', undefined, ['B'], undefined],
+    ['忆', undefined, ['B'], ['breath']],
+  ])
+  // Inactive version v2 must also remap cleanly onto all 4 single-char tokens
+  assert.deepEqual(
+    line.tokens.map((t) => v2.assignments[t.id]),
+    [['C'], ['C'], ['A'], ['A']]
+  )
+  assert.deepEqual(
+    line.tokens.map((t) => v1.assignments[t.id]),
+    [['A'], ['A'], ['B'], ['B']]
+  )
 })

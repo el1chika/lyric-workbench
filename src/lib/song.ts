@@ -1,4 +1,4 @@
-import type { CustomDictEntry, LyricLine, LyricSection, Member, SectionKind, Song, Token } from '../types'
+import type { CustomDictEntry, LyricLine, LyricSection, Member, SectionKind, Song, SongLanguage, Token } from '../types'
 import { containsKanji, katakanaToHiragana, splitRubySegments } from './kana'
 import { tokenizeLines } from './api'
 import { sameAssign } from './assign'
@@ -93,7 +93,12 @@ export const kindLabels: Record<SectionKind, string> = {
   outro: '尾声',
   other: '其他',
 }
-export async function importSections(source: string, translation: string, dict: CustomDictEntry[]) {
+export async function importSections(
+  source: string,
+  translation: string,
+  dict: CustomDictEntry[],
+  language: SongLanguage = 'ja'
+) {
   const proposal = parseStructureByRules(source, translation)
   if (!proposal.sections.length) {
     return [
@@ -125,7 +130,7 @@ export async function importSections(source: string, translation: string, dict: 
       }
     }),
   }))
-  const result = rows.length ? await tokenizeLines(rows, dict) : []
+  const result = rows.length ? await tokenizeLines(rows, dict, language) : []
   sections.flatMap((s) => s.lines).forEach((l, i) => (l.tokens = result[i].map((t) => ({ ...t, id: uid() }))))
   return sections
 }

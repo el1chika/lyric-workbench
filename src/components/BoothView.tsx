@@ -117,7 +117,7 @@ export default function BoothView() {
                       }}
                     >
                       <LineMeta line={line} showTime={times} stamping={activeStamping} />
-                      <RubyLine line={line} members={song.members} options={options} />
+                      <RubyLine line={line} members={song.members} options={options} language={song.language} />
                     </div>
                     {activeStamping && (
                       <button

@@ -888,6 +888,11 @@ nav .current {
   font-style: italic;
   font-weight: 620;
 }
+.jp.zh {
+  font-family: var(--font-ui);
+  font-weight: 560;
+  letter-spacing: 0.03em;
+}
 ruby {
   ruby-align: center;
   ruby-position: over;

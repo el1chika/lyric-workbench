@@ -8,6 +8,7 @@ import type {
   MemberBinding,
   ReviewComment,
   Song,
+  SongLanguage,
   UserRole,
   VocalMark,
   WorkbenchDB,
@@ -562,12 +563,13 @@ export async function deleteSongAudioApi(
 
 export async function tokenizeLines(
   lines: string[],
-  customDict: CustomDictEntry[]
+  customDict: CustomDictEntry[],
+  language: SongLanguage = 'ja'
 ): Promise<Array<Array<{ surface: string; reading?: string; romaji?: string; hasKanji?: boolean }>>> {
   const res = await adminFetch('/api/tokenize', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ lines, customDict }),
+    body: JSON.stringify({ lines, customDict, language }),
   })
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: '分词服务不可用' }))

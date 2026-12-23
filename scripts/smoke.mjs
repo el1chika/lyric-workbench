@@ -141,7 +141,16 @@ try {
     (await json('tokenize', 200, { lines: ['青春'], customDict: [] })).lines[0][0].reading,
     'せいしゅん'
   )
-  console.log('PASS tokenizer caps, dictionary override, 64kb default')
+  const zhTok = await json('tokenize', 200, { lines: ['一首恋音☆浪漫曲', "Baby 制造回忆"], language: 'zh' })
+  assert.equal(zhTok.engine, 'zh-char')
+  assert.deepEqual(zhTok.lines[0].map((t) => t.surface), ['一', '首', '恋', '音', '☆', '浪', '漫', '曲'])
+  assert.ok(zhTok.lines[0].every((t) => t.reading === undefined && t.romaji === undefined))
+  assert.deepEqual(zhTok.lines[1].map((t) => t.surface), ['Baby', ' ', '制', '造', '回', '忆'])
+  const enTok = await json('tokenize', 200, { lines: ["Don't stop!"], language: 'en' })
+  assert.equal(enTok.engine, 'en-word')
+  assert.deepEqual(enTok.lines[0].map((t) => t.surface), ["Don't", ' ', 'stop', '!'])
+  await json('tokenize', 400, { lines: ['hi'], language: 'fr' })
+  console.log('PASS tokenizer caps, dictionary override, 64kb default, zh/en language split')
   const parse = async (name, content) =>
     (
       await json('parse-file', 200, {

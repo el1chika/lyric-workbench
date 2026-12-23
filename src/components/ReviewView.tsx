@@ -519,7 +519,7 @@ export default function ReviewView() {
                     >
                       <div className="inlineLyricPane">
                         <LineMeta line={l} />
-                        <RubyLine line={l} members={song.members} options={{ ...defaults, rubyMode }} />
+                        <RubyLine line={l} members={song.members} options={{ ...defaults, rubyMode }} language={song.language} />
                         {canWriteComments && (
                           <button
                             className={'inlineAddBtn ' + (quote?.id === l.id ? 'tint' : '')}
@@ -584,7 +584,7 @@ export default function ReviewView() {
                       }}
                     >
                       <LineMeta line={l} />
-                      <RubyLine line={l} members={song.members} options={{ ...defaults, rubyMode }} />
+                      <RubyLine line={l} members={song.members} options={{ ...defaults, rubyMode }} language={song.language} />
                       {canWriteComments && (
                         <button
                           className={quote?.id === l.id ? 'tint' : ''}

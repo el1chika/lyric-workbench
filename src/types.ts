@@ -8,6 +8,8 @@ export type CommentStatus = 'open' | 'modified' | 'resolved';
 
 export type UserRole = 'super_admin' | 'group_admin' | 'reviewer' | 'member';
 
+export type SongLanguage = 'ja' | 'zh' | 'en';
+
 export interface MemberBinding {
   groupId: string;
   memberId: string;
@@ -156,6 +158,7 @@ export interface Song {
   title: string;
   subtitle?: string;
   version?: string;
+  language?: SongLanguage;
   bpm?: number;
   musicalKey?: string;
   notes?: string;

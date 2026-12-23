@@ -51,6 +51,7 @@ export function validateDictionaryEntry(entry) {
 export function validateSongShape(song) {
   return isRecord(song) && strings(song, ['id', 'groupId', 'title', 'createdAt', 'updatedAt']) &&
     optional(song, ['subtitle', 'version', 'musicalKey', 'notes', 'shareToken']) && optional(song, ['bpm'], isNumber) &&
+    optional(song, ['language'], (value) => ['ja', 'zh', 'en'].includes(value)) &&
     listOf(song.members, validateMember) && listOf(song.sections, validateSection) && listOf(song.comments, validateComment) &&
     optional(song, ['activeAssignVersionId']) && optional(song, ['order'], isNumber) &&
     optional(song, ['assignVersions'], (value) => listOf(value, validateAssignVersion)) &&

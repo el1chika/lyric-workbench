@@ -143,6 +143,24 @@ function hasKanji(str) {
   return /[\u3005\u3007\u3400-\u9fff\uf900-\ufaff\u{20000}-\u{323af}]/u.test(str)
 }
 
+function tokenizeZhSingleChar(line) {
+  const tokens = []
+  const chunks = String(line || '').match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[ \t]+|[\s\S]/gu) || []
+  for (const surface of chunks) {
+    tokens.push(hasKanji(surface) ? { surface, hasKanji: true } : { surface })
+  }
+  return tokens
+}
+
+function tokenizeEnglishLine(line) {
+  const tokens = []
+  const chunks = String(line || '').match(/[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*|[ \t]+|[\s\S]/gu) || []
+  for (const surface of chunks) {
+    tokens.push(hasKanji(surface) ? { surface, hasKanji: true } : { surface })
+  }
+  return tokens
+}
+
 function tokenizeLineWithDict(line, tokenizer, dictMap, phrases) {
   const rawTokens = tokenizer.tokenize(line)
   const result = []
@@ -1013,7 +1031,7 @@ function pick(record, keys) {
 
 function projectSharedSong(song) {
   return {
-    ...pick(song, ['id', 'groupId', 'title', 'subtitle', 'version', 'bpm', 'musicalKey', 'createdAt', 'updatedAt']),
+    ...pick(song, ['id', 'groupId', 'title', 'subtitle', 'version', 'language', 'bpm', 'musicalKey', 'createdAt', 'updatedAt']),
     members: song.members.map((member) => pick(member, ['id', 'name', 'color', 'shortName'])),
     sections: song.sections.map((section) => ({
       ...pick(section, ['id', 'code', 'label', 'kind', 'column']),
@@ -1089,16 +1107,23 @@ app.post('/api/share/:token/comments', (req, res) => {
   res.json({ ok: true, comment })
 })
 
-// Tokenize & furigana annotate lyrics with kuromoji + custom dictionary
+// Tokenize & furigana annotate lyrics with kuromoji + custom dictionary (or single-char/word split for zh/en)
 app.post('/api/tokenize', async (req, res) => {
   try {
     const lines = req.body?.lines
+    const language = req.body?.language ?? 'ja'
+    if (!['ja', 'zh', 'en'].includes(language)) return res.status(400).json({ error: 'Invalid language' })
     const clean = (text) => !/[\u0000\ud800-\udfff]/u.test(text)
     if (!Array.isArray(lines) || lines.some((line) => typeof line !== 'string' || !clean(line)))
       return res.status(400).json({ error: 'Invalid lines' })
     if (lines.length > 500 || lines.some((line) => line.length > 2000) ||
         lines.reduce((n, line) => n + line.length, 0) > 50000)
       return res.status(413).json({ error: '最多 500 行、单行 2000 字符、总计 50000 字符' })
+    if (language === 'zh' || language === 'en') {
+      const split = language === 'zh' ? tokenizeZhSingleChar : tokenizeEnglishLine
+      const tokenized = lines.map((line) => (line.trim() ? split(line) : []))
+      return res.json({ lines: tokenized, engine: language === 'zh' ? 'zh-char' : 'en-word' })
+    }
     const dict = req.body.customDict === undefined ? readDB().customDict : req.body.customDict
     if (!Array.isArray(dict)) return res.status(400).json({ error: 'Invalid dictionary' })
     if (dict.length > 2000) return res.status(413).json({ error: '常用词库最多 2000 条' })

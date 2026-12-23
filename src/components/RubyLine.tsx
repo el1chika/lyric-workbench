@@ -2,7 +2,8 @@ import { Fragment, type ReactNode } from 'react'
 import { getAssignmentStyle, getUniformLineAssign } from '../lib/assign'
 import { splitRubySegments, tokenRomaji } from '../lib/kana'
 import { VOCAL_MARK_LABELS } from '../lib/export'
-import type { LyricLine, Member } from '../types'
+import type { LyricLine, Member, SongLanguage } from '../types'
+import { songHtmlLang } from '../lib/language'
 
 import { CheckBox } from './ui'
 
@@ -54,6 +55,7 @@ export default function RubyLine({
   line,
   members,
   options = defaults,
+  language,
   interactive = false,
   tokenLevel = false,
   badges,
@@ -61,15 +63,22 @@ export default function RubyLine({
   line: LyricLine
   members: Member[]
   options?: Display
+  language?: SongLanguage
   interactive?: boolean
   tokenLevel?: boolean
   badges?: ReactNode
 }) {
   const uniform = options.colors && !tokenLevel ? getUniformLineAssign(line.tokens) : undefined
   const full = paint(uniform, members)
+  const isZh = language === 'zh'
+  const isEn = line.isEnglish || language === 'en'
+  const rtLang = (roman: string) => (isZh ? 'zh-Latn' : roman ? 'ja-Latn' : 'ja')
   return (
     <div className="lyric">
-      <div lang="ja" className={'jp' + (line.isEnglish ? ' en' : '')}>
+      <div
+        lang={line.isEnglish ? 'en' : songHtmlLang(language)}
+        className={'jp' + (isEn ? ' en' : '') + (isZh && !line.isEnglish ? ' zh' : '')}
+      >
         <span {...full} className={'phrase' + full.className}>
           {line.tokens.map((t, i) => {
             const roman = options.rubyMode === 'romaji' ? tokenRomaji(t) : ''
@@ -98,7 +107,7 @@ export default function RubyLine({
                     s.rt ? (
                       <ruby key={j}>
                         {s.text}
-                        <rt lang={roman ? 'ja-Latn' : 'ja'}>{s.rt}</rt>
+                        <rt lang={rtLang(roman)}>{s.rt}</rt>
                       </ruby>
                     ) : (
                       s.text

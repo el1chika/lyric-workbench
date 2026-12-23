@@ -450,7 +450,14 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     applyPaint(id, i, !start || e.shiftKey, drag.current)
   }
   async function refresh() {
-    if (!confirm('按词库重新分词/注音？将重算手动读音，保留歌割、演唱记号和换行。')) return
+    const lang = song.language || 'ja'
+    const promptText =
+      lang === 'zh'
+        ? '按中文/粤语单字重新切分并清理日语假名？将保留歌割、演唱记号和换行。'
+        : lang === 'en'
+          ? '按英文单词重新切分并清理假名？将保留歌割、演唱记号和换行。'
+          : '按词库重新分词/注音？将重算手动读音，保留歌割、演唱记号和换行。'
+    if (!confirm(promptText)) return
     const targetSongId = song.id
     const seq = ++refreshSeqRef.current
     const isStale = () =>
@@ -460,7 +467,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     working(true)
     try {
       const rows = linesOf(song)
-      const parts = await tokenizeLines(rows.map(textOf), db.customDict)
+      const parts = await tokenizeLines(rows.map(textOf), db.customDict, lang)
       if (isStale()) return
       change((s) => {
         if (s.id !== targetSongId) return
@@ -469,7 +476,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
           if (current && textOf(current) === textOf(r)) retokenize(current, parts[i], true, s)
         })
       })
-      notify('已完成分词和注音')
+      notify(lang === 'ja' ? '已完成分词和注音' : lang === 'zh' ? '已按单字重新分词并清理假名' : '已完成重新分词')
     } catch (e) {
       if (isStale()) return
       notify((e as Error).message)
@@ -664,16 +671,24 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                 <>
                   <button className="border" disabled={busy} onClick={refresh}>
                     <Languages />
-                    {busy ? '分词中…' : '重新分词/注音'}
+                    {busy
+                      ? '分词中…'
+                      : song.language === 'zh'
+                        ? '单字重切/清假名'
+                        : song.language === 'en'
+                          ? '重新分词'
+                          : '重新分词/注音'}
                   </button>
                   <button className="border" onClick={() => open({ type: 'structure' })}>
                     <ListTree />
                     AI 整理段落
                   </button>
-                  <button className="tint" onClick={() => open({ type: 'ai' })}>
-                    <Sparkles />
-                    AI 复核读音
-                  </button>
+                  {(!song.language || song.language === 'ja') && (
+                    <button className="tint" onClick={() => open({ type: 'ai' })}>
+                      <Sparkles />
+                      AI 复核读音
+                    </button>
+                  )}
                 </>
               )}
               {!allowFullEdit && canEditLight && !inspect && (
@@ -749,6 +764,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                         line={l}
                         members={song.members}
                         options={{ ...defaults, rubyMode }}
+                        language={song.language}
                         interactive={allowTokenClick}
                         tokenLevel={word && painting}
                       />
