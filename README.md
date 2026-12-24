@@ -27,7 +27,7 @@
 
 - **前端**：React 19 + TypeScript + Vite 7
 - **后端**：Node.js（建议 >= 22.18）+ Express 5 + `kuromoji` + `mammoth`（可选 `ffmpeg` 用于 WAV 自动转码 MP3）
-- **桌面端**：Electron + `electron-builder`（Windows NSIS/Portable、macOS `arm64`/`x64` DMG/ZIP）
+- **桌面端**：Electron + `electron-builder`（Windows NSIS/Portable、macOS Universal DMG/ZIP）
 
 ## 快速开始
 
@@ -46,7 +46,7 @@ npm run desktop
 # 打包 Windows 安装包与便携版（输出至 release/）
 npm run desktop:win
 
-# 在 macOS 上打包 DMG 与 ZIP（arm64 / x64）
+# 在 macOS 上打包 Universal DMG 与 ZIP（适用 Apple Silicon 与 Intel Mac）
 npm run desktop:mac
 ```
 
@@ -56,6 +56,8 @@ npm run desktop:mac
 git tag v1.0.0
 git push origin v1.0.0
 ```
+
+Releases 中 macOS 仅推荐下载通用安装包 `Lyric-Workbench-*-universal.dmg`（适用 Apple Silicon 与 Intel Mac，同名 `.zip` 备用）；Universal 仅合并架构，不解决签名或公证问题。
 
 桌面端默认将歌词库保存在系统应用数据目录：
 - Windows：`%APPDATA%\Lyric Workbench\data`
