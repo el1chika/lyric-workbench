@@ -25,6 +25,10 @@
     'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
   --font-mono: ui-monospace, 'Cascadia Mono', Consolas, monospace;
   --shadow: 0 2px 4px #1c254307, 0 1px 1px #1c254304;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
   font: 14px/1.5 var(--font-ui);
   color-scheme: light;
   -webkit-font-smoothing: antialiased;
@@ -33,6 +37,14 @@
   box-sizing: border-box;
   scrollbar-width: thin;
   scrollbar-color: #abb3c251 transparent;
+}
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+}
+#root {
+  height: 100%;
 }
 body {
   margin: 0;
@@ -232,9 +244,22 @@ main,
   min-width: 0;
 }
 .app {
-  height: 100dvh;
+  /* Anchor to the viewport rather than a dynamic height that can lag during iOS PWA rotation. */
+  position: fixed;
+  inset: 0;
   max-width: 100%;
-  overflow-x: clip;
+  overflow: hidden;
+}
+.top,
+.brush,
+.score,
+.player,
+.boothControls,
+.shareHeader,
+.reviewsTop,
+.sidebar {
+  padding-left: calc(var(--edge-gutter) + var(--safe-left));
+  padding-right: calc(var(--edge-gutter-right, var(--edge-gutter)) + var(--safe-right));
 }
 .workspace,
 .editing,
@@ -254,8 +279,13 @@ main,
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
-  min-height: 60vh;
+  justify-content: safe center;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  padding: calc(14px + var(--safe-top)) calc(14px + var(--safe-right))
+    calc(14px + var(--safe-bottom)) calc(14px + var(--safe-left));
   gap: 18px;
   color: var(--text);
 }
@@ -290,9 +320,10 @@ main,
 .sidebar {
   background: var(--side);
   border-right: 1px solid var(--line);
+  --edge-gutter: 14px;
   width: 228px;
   flex: none;
-  padding: 0 14px;
+  padding-top: var(--safe-top);
 }
 .sidebar > header {
   height: 76px;
@@ -432,12 +463,13 @@ main,
   padding: 11px;
 }
 .top {
+  --edge-gutter: 22px;
   display: flex;
+  flex: none;
   align-items: center;
   gap: 14px;
   min-height: 76px;
-  padding: env(safe-area-inset-top) calc(22px + env(safe-area-inset-right)) 0
-    calc(22px + env(safe-area-inset-left));
+  padding-top: var(--safe-top);
   border-bottom: 1px solid var(--line);
   background: var(--paper);
 }
@@ -535,8 +567,9 @@ nav .current {
   border-color: #c8c6ff;
 }
 .brush {
+  --edge-gutter: 22px;
   gap: 7px;
-  padding: 13px 22px;
+  padding-block: 13px;
   border-bottom: 1px solid var(--line);
   overflow-x: auto;
   flex: none;
@@ -577,9 +610,10 @@ nav .current {
   background: var(--canvas);
 }
 .score {
+  --edge-gutter: 28px;
   max-width: 1050px;
   margin: auto;
-  padding: 22px 28px 64px;
+  padding-block: 22px 64px;
 }
 .scoreHeading {
   margin-bottom: 18px;
@@ -1084,13 +1118,13 @@ rt[lang='ja-Latn'] {
   font-size: 11px;
 }
 .player {
+  --edge-gutter: 24px;
   display: flex;
   align-items: center;
   flex: none;
   gap: 20px;
   border-top: 1px solid var(--line);
-  padding: 15px calc(24px + env(safe-area-inset-right)) calc(15px + env(safe-area-inset-bottom))
-    calc(24px + env(safe-area-inset-left));
+  padding-block: 15px calc(15px + var(--safe-bottom));
   background: var(--paper);
   box-shadow: 0 -2px 14px #242a4604;
   z-index: 2;
@@ -1141,10 +1175,14 @@ rt[lang='ja-Latn'] {
 }
 .progress {
   flex: 1;
+  min-width: 0;
   font: 500 12px/1.4 var(--font-mono);
   color: var(--muted);
-  font-variant-numeric: tabular-nums;
   gap: 12px;
+}
+.progress .time {
+  flex: none;
+  font-variant-numeric: tabular-nums;
 }
 .track {
   flex: 1;
@@ -1520,7 +1558,8 @@ body.booth-dark {
   --select-tag-fg: #c7d2fe;
 }
 .boothControls {
-  padding: 12px 18px;
+  --edge-gutter: 18px;
+  padding-block: 12px;
   justify-content: center;
   gap: 14px;
   border-bottom: 1px solid var(--line);
@@ -1631,11 +1670,13 @@ body.booth-dark .cue .mark {
 }
 .shareHeader,
 .reviewsTop {
-  padding: 15px 24px;
+  --edge-gutter: 24px;
+  padding-block: 15px;
   border-bottom: 1px solid var(--line);
   flex-wrap: wrap;
 }
 .shareHeader {
+  padding-top: calc(15px + var(--safe-top));
   font-size: 19px;
 }
 .shareHeader span.push {
@@ -1779,15 +1820,15 @@ body.booth-dark .cue .mark {
 }
 @media (max-width: 1380px) {
   .sidebar {
+    --edge-gutter: 11px;
     width: 205px;
-    padding-inline: 11px;
   }
   .inspector {
     width: 230px;
     padding-inline: 14px;
   }
   .top {
-    padding-inline: 14px;
+    --edge-gutter: 14px;
     gap: 5px;
   }
   nav {
@@ -1798,14 +1839,15 @@ body.booth-dark .cue .mark {
     font-size: 13px;
   }
   .brush {
-    padding-inline: 14px;
+    --edge-gutter: 14px;
     gap: 5px;
   }
   .brush > button {
     padding-inline: 7px;
   }
   .score {
-    padding: 18px;
+    --edge-gutter: 18px;
+    padding-block: 18px;
   }
   .tools .save span {
     display: none;
@@ -1880,13 +1922,12 @@ body.booth-dark .cue .mark {
 }
 @media (max-width: 1050px) {
   .sidebar {
+    --edge-gutter: 14px;
     position: fixed;
     inset: 0 auto 0 0;
     width: min(268px, 82vw);
     z-index: 31;
-    padding-top: env(safe-area-inset-top);
-    padding-bottom: env(safe-area-inset-bottom);
-    padding-left: calc(14px + env(safe-area-inset-left));
+    padding-bottom: var(--safe-bottom);
     box-shadow: 8px 0 30px #111b3328;
   }
   .shade {
@@ -1916,16 +1957,13 @@ body.booth-dark .cue .mark {
     flex: 1;
   }
   .player {
-    padding: 12px;
+    --edge-gutter: 12px;
+    padding-block: 12px calc(12px + var(--safe-bottom));
     gap: 10px;
   }
   .transport,
   .loop {
     gap: 0;
-  }
-  .brush {
-    flex-wrap: nowrap;
-    -webkit-overflow-scrolling: touch;
   }
   .brush button {
     flex: none;
@@ -1960,12 +1998,6 @@ body.booth-dark .cue .mark {
     min-height: 36px;
     border: 1px solid var(--line);
     background: var(--paper);
-  }
-  .brush {
-    scrollbar-width: none;
-  }
-  .brush::-webkit-scrollbar {
-    display: none;
   }
   .brush > button,
   .brush .segment button {
@@ -2030,11 +2062,11 @@ body.booth-dark .cue .mark {
 }
 @media (max-width: 900px) {
   .top {
+    --edge-gutter: 12px;
     flex-wrap: wrap;
     gap: 4px 8px;
     min-height: 0;
-    padding: calc(7px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 0
-      calc(12px + env(safe-area-inset-left));
+    padding-top: calc(6px + var(--safe-top));
   }
   .top button {
     min-height: 36px;
@@ -2047,7 +2079,7 @@ body.booth-dark .cue .mark {
     order: 3;
     width: 100%;
     justify-content: space-between;
-    min-height: 42px;
+    min-height: 38px;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
@@ -2057,8 +2089,8 @@ body.booth-dark .cue .mark {
     display: none;
   }
   nav button {
-    padding: 7px 6px;
-    min-height: 40px;
+    padding: 6px;
+    min-height: 36px;
     flex: 1 0 auto;
     white-space: nowrap;
   }
@@ -2095,9 +2127,10 @@ body.booth-dark .cue .mark {
 }
 @media (max-width: 860px) {
   .player {
+    --edge-gutter: 14px;
+    --edge-gutter-right: 16px;
     flex-wrap: wrap;
-    padding: 10px calc(12px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom))
-      calc(12px + env(safe-area-inset-left));
+    padding-block: 10px calc(10px + var(--safe-bottom));
     gap: 8px;
     align-items: center;
     justify-content: flex-start;
@@ -2125,7 +2158,6 @@ body.booth-dark .cue .mark {
   .progress {
     order: 2;
     flex: 1 1 140px;
-    min-width: 0;
     gap: 8px;
   }
   .track input {
@@ -2189,7 +2221,8 @@ body.booth-dark .cue .mark {
     min-width: 240px;
   }
   .reviewsTop {
-    padding: 9px 12px;
+    --edge-gutter: 12px;
+    padding-block: 9px;
   }
   .reviewsTop h2 {
     font-size: 15px;
@@ -2204,8 +2237,9 @@ body.booth-dark .cue .mark {
     padding: 0 12px 24vh;
   }
   .boothControls {
+    --edge-gutter: 12px;
     gap: 6px;
-    padding: 10px 12px;
+    padding-block: 10px;
   }
   .boothControls button {
     font-size: 12px;
@@ -2247,15 +2281,12 @@ body.booth-dark .cue .mark {
     font-size: 12px;
     padding-inline: 4px;
   }
-  .top {
-    padding: calc(7px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 0
-      calc(8px + env(safe-area-inset-left));
-  }
   .identity {
     max-width: 48%;
   }
   .score {
-    padding: 8px 8px 36px;
+    --edge-gutter: 8px;
+    padding-block: 8px 36px;
   }
   .scoreHeading {
     flex-wrap: wrap;
@@ -2338,9 +2369,10 @@ body.booth-dark .cue .mark {
     font-size: 12px;
   }
   .player {
+    --edge-gutter: 8px;
+    --edge-gutter-right: 8px;
     gap: 4px 5px;
-    padding: 6px calc(8px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom))
-      calc(8px + env(safe-area-inset-left));
+    padding-block: 6px calc(6px + var(--safe-bottom));
   }
   .load {
     max-width: none;
@@ -2444,9 +2476,10 @@ body.booth-dark .cue .mark {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .boothControls {
+    --edge-gutter: 10px;
     max-height: 168px;
     overflow-y: auto;
-    padding: 8px 10px;
+    padding-block: 8px;
     gap: 6px;
   }
   .boothControls button {
@@ -2679,11 +2712,17 @@ body.booth-dark .cue .mark {
 }
 
 /* Multi-user auth, scoped permissions, versions, audio tracks & custom sorting */
+#root > .loginPage,
+#root > .empty {
+  max-height: var(--entry-viewport-height, 100%);
+}
 .loginPage {
-  min-height: 100dvh;
+  height: 100%;
+  overflow-y: auto;
   display: grid;
-  place-items: center;
-  padding: 20px;
+  place-items: safe center;
+  padding: calc(20px + var(--safe-top)) calc(20px + var(--safe-right))
+    calc(20px + var(--safe-bottom)) calc(20px + var(--safe-left));
   background: var(--canvas);
 }
 .loginCard {
@@ -3171,8 +3210,7 @@ body.booth-dark .cue .mark {
     font-size: 16px;
   }
   .top {
-    padding: calc(6px + env(safe-area-inset-top)) calc(8px + env(safe-area-inset-right)) 0
-      calc(8px + env(safe-area-inset-left));
+    --edge-gutter: 8px;
     gap: 4px 6px;
   }
   .top .sidebarToggle {
@@ -3235,8 +3273,11 @@ body.booth-dark .cue .mark {
     font-size: 12.5px;
   }
   .brush {
-    padding: 6px 8px;
+    --edge-gutter: 8px;
+    flex-wrap: nowrap;
+    padding-block: 6px;
     gap: 4px;
+    -webkit-overflow-scrolling: touch;
   }
   .brush > button,
   .brush .segment button {
@@ -3251,5 +3292,21 @@ body.booth-dark .cue .mark {
   .brush .rule {
     margin: 0 2px;
     height: 16px;
+  }
+}
+@media (min-width: 641px) and (max-width: 1050px) {
+  .brush {
+    padding-block: 7px;
+  }
+  .brush > button,
+  .brush .segment button {
+    min-height: 32px;
+    padding: 4px 8px;
+  }
+}
+@media (pointer: coarse) and (orientation: landscape) {
+  .standalone-webapp .top {
+    /* The stacked system status widget can extend left of the hardware inset. */
+    padding-right: calc(var(--edge-gutter) + max(var(--safe-right), 68px));
   }
 }

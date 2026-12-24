@@ -258,7 +258,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
         </button>
       </div>
       <div className="progress flex">
-        <span>{formatTime(time)}</span>
+        <span className="time">{formatTime(time)}</span>
         <div className="track">
           <div style={{ width: pct(time) }} />
           {duration > 0 &&
@@ -285,7 +285,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
             onChange={(e) => seek(+e.target.value)}
           />
         </div>
-        <span>{formatTime(duration)}</span>
+        <span className="time">{formatTime(duration)}</span>
       </div>
       <span className="playerBreak" aria-hidden="true" />
       <div className="volume flex">

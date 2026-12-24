@@ -1,117 +1,207 @@
 # Lyric Workbench（歌词工作台）
 
-本地优先的日语偶像 / 声乐歌词制作工作台，覆盖 **导入注音 → 歌割编辑 → 录音提词 → 后期批阅 → A3/A4 排版导出** 全流程。支持 **Windows / macOS 独立桌面端（Electron）**、**本机浏览器服务** 与 **Linux 多用户协作服务器（适配手机/平板触屏操作）**。
+面向偶像团体与人声录制的日文、中文、英文歌词与歌割工作台，覆盖歌词导入分词、成员歌割、歌割历史追溯、录音提词、后期批阅及 A3/A4 歌纸排版导出。
 
-## 核心功能
+支持两种运行模式：
+- **本地单人桌面版（Windows / macOS Electron）**：开箱即用、免登录、数据保存在本机。
+- **团队协作网页版（Node.js 多用户 RBAC）**：按团体与角色隔离权限，支持多人在线协作、成员受控分词与多轨 Demo 试听。
 
-- **双模式运行（免登录单人 / 多用户 RBAC）**：
-  - 默认本机与桌面端使用免登录单人模式（`AUTH_MODE=local`，可选 `ADMIN_TOKEN`）。
-  - 服务器可启用多用户协作模式（`AUTH_MODE=users`），支持 **超级管理员 / 团体管理员 / 审阅 / 成员（只读）** 4 级角色、Cookie 会话鉴权与防爆破限流、按团体隔离权限；团体管理员可为本团单独配置加密 AI 密钥，留空时可回退使用全局共享配置（不向非超管暴露全局端点与密钥）。
-- **导入与自动注音**：支持 RTF（Shift-JIS / GBK / Windows-1252 / UTF-8）、DOCX、TXT（含 UTF-8 / UTF-16 BOM）及粘贴导入；内置离线 `kuromoji` 分词注音与自定义常用词库，支持 AI 辅助或离线规则自动分段落、断句与日中对齐（应用前可预览差异）。
-- **一歌多版歌割与词元编辑**：逐词元修改读音、罗马音、拆分/合并、存入词库；支持多成员斜条纹歌割涂色、`ALL` 合唱、声乐记号（`V` 换气、`/` 断句、`—` 拖音、`•` 重音、`°` 气声）与软换行。同一首歌支持维护多套 **歌割版本（`assignVersions`）**，共享歌词、注音、时间码与批注，独立保存各版本歌割与记号，改词/拆分/合并/结构重排时自动跨版本同步；顶部标题栏可快速切换预览与管理版本。
-- **侧边栏排序与分组管理**：支持本地切换「自定义顺序 / 最近更新 / 歌名 A–Z」；在自定义顺序下提供 **「排序 / 完成」** 模式开关（日常浏览保持单行简洁），排序模式下支持桌面拖拽与手机/平板上下移按钮调整团体（超管）及团体内歌曲顺序（超管 / 本团管理员）并持久化同步。
-- **录音提词（Booth）与多轨 Demo**：
-  - **默认浅色主题**，工具栏可一键切换 `浅色 / 深色` 大字提词界面（深色模式下 `<rt>` 注音保持高对比度清晰可读），支持字号调节、双栏、时间码与 `打点模式`（键盘 `T` / `Shift+T` 或移动端触屏控制条自动前进打点）。
-  - 服务器 **多轨 Demo 音轨管理**：每首歌最多 5 条音轨，支持上传 MP3（≤ 30 MiB）与 WAV（≤ 150 MiB，服务器自动经 `ffmpeg` 转码为 256kbps MP3 并保留原采样率与声道，完成后立即删除临时 WAV），提供登录鉴权与 HTTP Range 流式试听（无下载按钮），同时保留本机音频临时试听覆盖。
-- **后期批阅、私密意见与访客分享**：
-  - 支持行内并排 / 分栏双视图、状态/分类/成员筛选与「仅看有批注」；批注支持 **指定成员可见** 与 **全员可见**（新建行批注时自动预选该行歌割成员）。
-  - 成员账号登录后默认进入批阅视图，服务端严格隔离仅返回写给本人绑定成员及全员可见的意见，并高亮「给我的意见」；审阅可进行读音、罗马音、记号、打点轻量修正及己方批注维护；公开只读访客分享链接（`/?share=<token>`）自动脱敏隐藏定向私密意见与服务器音频。
-  - 支持批注 JSON 合并与 Markdown 汇总导出（含目标成员标签）。
-- **排版与多格式导出**：A3 横向单页（自动适配字号与三栏均衡排布）与 A4 纵向分页打印/PDF、PNG 图片、单文件离线 HTML、LRC、多种 TXT 与单曲/完整/设置 JSON 备份（导出时自动剥离服务器 `audioTracks` 与团体 AI 凭据）；成员只读端保留打印/PDF 与 PNG 导出。
-- **安全与数据保护**：
-  - AI 模型 API Key 按作用域（全局与各团体）在后端独立加密保存（`.llm-secret.json`，Windows 使用当前用户 DPAPI，Linux/macOS 使用 `0o600` AES-256-GCM，支持兼容读取旧版 v1 并在多用户/分团写入时升级至 v2），不写入 `db.json`、备份文件或浏览器缓存，且严格绑定端点与作用域。
-  - LLM 请求内置 SSRF 网段拦截、DNS 固定、禁止重定向与密钥脱敏日志。
-  - 单写入进程互斥锁、原子落盘与上一版脱敏备份（`db.json.bak`），提供独立数据库恢复命令。
+---
 
-## 技术栈
+## 核心功能一览
 
-- **前端**：React 19 + TypeScript + Vite 7
-- **后端**：Node.js（建议 >= 22.18）+ Express 5 + `kuromoji` + `mammoth`（可选 `ffmpeg` 用于 WAV 自动转码 MP3）
-- **桌面端**：Electron + `electron-builder`（Windows NSIS/Portable、macOS Universal DMG/ZIP）
+- **多语言歌词与注音分词**
+  - 支持自动识别与手动切换三种语言模式：**日文**（内置离线 `kuromoji` 分词与假名注音，支持自定义常用词库）、**中文**（含粤语，单字切分、不自动标日语假名，支持单字手动注音与中文字体优化）、**英文**（按词切分）。
+  - 可逐词/逐字编辑读音、罗马音、行内软换行、拆词合并，或将高频词存入常用词库。
+
+- **歌割分配与多版本管理**
+  - 支持整行涂色、按词（中文按字）画笔涂色、多人合唱、全员齐唱（`ALL`）与橡皮擦。
+  - 同一首歌可维护多套并行歌割方案（例如 6 人原版 / 5 人代役版），共享歌词、注音、时间码与批注，各版本独立保存成员分配与演唱记号（`V` 换气、`/` 断句、`—` 拖音、`•` 重音、`°` 气声）；改词或重新分词时自动重映射并保留所有版本的歌割与记号。
+
+- **歌割历史版本管理**
+  - 历史快照独立持久化存储于 `assign-history/`（单曲最多保留 120 条，优先保留手动快照），与主库解耦。
+  - 支持自动留痕（首次变更自动补录基准快照，3 分钟内同一用户的连续编辑自动合并）与手动命名快照。
+  - 支持逐行逐词 Diff 对比（对比当前 / 对比上一条 / 仅看快照）；仅管理员可执行防丢失回滚（回滚前自动生成备份快照）与清理快照。
+
+- **成员歌割分词授权（网页多用户模式）**
+  - 内置 4 级角色：超级管理员（`super_admin`）、团体管理员（`group_admin`）、审阅（`reviewer`）、成员（`member`）。
+  - 超级管理员或团体管理员可为指定 `member` 开启「允许编辑歌割（`canAssignLyrics`）」权限：仅允许修改成员分配，严禁任何删除与非分配改动；编辑过程本地自动保存草稿，手动保存直通生效，并带并发冲突检测（他人同期更新时提示冲突而非静默覆盖）。
+
+- **智能导入与段落整理**
+  - 支持导入 TXT（UTF-8 / UTF-16 BOM）、DOCX、RTF（Shift-JIS / GBK / Windows-1252 / UTF-8）及直接粘贴。
+  - 支持离线规则或 OpenAI 兼容 LLM 自动整理段落、分行与中译对齐（识别 `[1A-1]`、`[2C']` 等子编号段落头，应用前可预览差异），并提供日语歌词 AI 读音复核（自动过滤无差异条目）。
+
+- **录音提词与多轨 Demo 音频**
+  - 支持服务端多轨 Demo 音轨管理（每曲最多 5 轨；MP3 ≤ 30 MiB，WAV ≤ 150 MiB 自动经 `ffmpeg` 转码为 256 kbps MP3 后删除临时文件，经 HTTP Range 鉴权流式播放且不提供下载），同时支持浏览器本地临时加载音频。
+  - 提词视图支持浅色/深色模式、单/双栏、A-B 循环、变速播放、自动滚动与快捷键打点（`T` / `Shift+T`）。
+
+- **后期批阅与定向私密意见**
+  - 支持行内与全曲批注、按状态/类别/成员筛选，以及「全员可见」或指定成员可见的定向录音意见（成员登录后仅可见全员意见及发给本人绑定成员的意见）。
+  - 支持生成免登录只读分享批阅链接（96-bit 随机令牌，支持创建、重置与撤销），分享页自动隐藏定向私密意见与服务器音轨，访客可提交限流保护的审阅意见。
+
+- **A3/A4 歌纸排版与导出**
+  - 支持 A3 横向三栏单页自动适配与 A4 纵向分页预览，可按需开关中文对照、歌割色块、演唱记号、批注清单与成员图例。
+  - 支持打印 / 导出 PDF、PNG 图片、单文件离线 HTML、LRC、纯文本 / 括号注音 / 纯假名 TXT，以及单曲 / 整库 / 设置 JSON 备份与恢复（导出备份自动剥离服务器音轨、分享令牌与 AI 密钥）。
+
+- **桌面端与移动端 / PWA 体验**
+  - 适配桌面浏览器、iOS / Android 手机与折叠屏 WebApp（支持添加到主屏幕的 standalone PWA 安全区与横竖屏布局）。
+
+---
 
 ## 快速开始
 
-### 1. 安装依赖
+### 环境要求
+
+- **源码运行 / 网页部署**：Node.js `>= 22.18.0`（见 `package.json` `engines`）。
+- **多轨 WAV 自动转码（可选）**：仅在网页版需要上传 WAV 并自动转为 256 kbps MP3 时需安装 `ffmpeg` 和 `ffprobe`；仅上传 MP3 时无需安装。
+- **桌面安装包**：直接从仓库 [Releases 页面](https://github.com/el1chika/lyric-workbench/releases) 下载对应平台安装包即可，无需安装 Node.js。
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| Windows (x64) 安装版 | `Lyric-Workbench-Setup-*-x64.exe` | 支持自选安装目录与快捷方式 |
+| Windows (x64) 便携版 | `Lyric-Workbench-Portable-*-x64.exe` | 单文件免安装，直接运行 |
+| macOS 通用版（推荐） | `Lyric-Workbench-*-universal.dmg` | 同时支持 Apple Silicon 与 Intel Mac |
+| macOS 通用版（备用） | `Lyric-Workbench-*-universal.zip` | 解压运行，适合不便挂载 DMG 的环境 |
+
+> **未签名提示**：当前桌面构建未进行商业代码签名或 Apple 公证。Windows 如弹出 SmartScreen 提示，确认来源为官方 Releases 后可点击「更多信息 → 仍要运行」；macOS 如提示无法验证开发者，请核验下载来源与文件完整性后再放行。
+
+### 本地开发启动
 
 ```bash
 npm install
-```
-
-### 2. 桌面端运行与打包（Windows / macOS）
-
-```bash
-# 本机启动桌面应用
-npm run desktop
-
-# 打包 Windows 安装包与便携版（输出至 release/）
-npm run desktop:win
-
-# 在 macOS 上打包 Universal DMG 与 ZIP（适用 Apple Silicon 与 Intel Mac）
-npm run desktop:mac
-```
-
-推送到 GitHub 后，可在仓库 **Actions → Desktop Release** 中手动触发构建（产物见 Artifacts），或推送 `v*` 标签自动构建并发布到 **Releases** 页面（见 [.github/workflows/desktop-release.yml](.github/workflows/desktop-release.yml)）：
-
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
-
-Releases 中 macOS 仅推荐下载通用安装包 `Lyric-Workbench-*-universal.dmg`（适用 Apple Silicon 与 Intel Mac，同名 `.zip` 备用）；Universal 仅合并架构，不解决签名或公证问题。
-
-桌面端默认将歌词库保存在系统应用数据目录：
-- Windows：`%APPDATA%\Lyric Workbench\data`
-- macOS：`~/Library/Application Support/Lyric Workbench/data`
-
-可在桌面菜单「文件」或「设置 → 桌面端数据目录」中打开目录，或一键迁移已有的 `data/db.json`。
-
-### 3. 本机 Web 服务运行
-
-```bash
-# 开发模式（前端 Vite 5173 + 后端 Express 3210）
 npm run dev
+```
 
-# 生产构建并启动（默认 http://127.0.0.1:3210，免登录单人模式）
+`npm run dev` 会同时启动前端 Vite（默认 `5173`）和后端 Express（默认 `3210`），浏览器访问 `http://localhost:5173`（`/api` 自动代理到 `3210`）。
+
+### 生产构建与启动（Web 服务）
+
+```bash
+# 仅部署纯 Node.js Web 服务时可跳过 Electron 二进制下载
+ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
 npm run build
 npm start
 ```
 
-### 4. 部署至 Linux 服务器（多用户协作 / 手机与平板访问）
+默认监听 `http://127.0.0.1:3210`（单人免登录模式）。
 
-服务器端只需运行纯 Node.js Web 服务，无需下载 Electron 二进制：
+### 桌面版打包与自动发版
 
 ```bash
-ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci
-npm run build
+# 构建前端并启动桌面窗口（已构建前端时可用 npm run desktop:run）
+npm run desktop
+
+# 打包 Windows x64 安装包与便携版（产物输出至 release/）
+npm run desktop:win
+
+# 在 macOS 上打包 Universal DMG 与 ZIP（产物输出至 release/）
+npm run desktop:mac
+
+# 仅输出未打包目录用于本地排查
+npm run desktop:pack
 ```
 
-如需启用多用户协作模式，请配置环境变量：
-- `AUTH_MODE=users`：开启账号密码登录与 4 级权限体系（不设置时默认 `local` 免登录单人模式）。
-- `INIT_ADMIN_USER` / `INIT_ADMIN_PASS`：首次启动且 `users.json` 不存在时必填（密码至少 8 位），用于初始化首位超级管理员。
-- `COOKIE_SECURE=auto`：按 HTTPS 或反代协议头自动设置 Cookie `Secure` 标记（生产 HTTPS 环境建议显式设为 `true`）。
-- 如需支持服务器上传 WAV 自动转码 256kbps MP3，请预先安装系统包 `ffmpeg`（仅上传 MP3 时非必需）。
+仓库已配置 GitHub Actions 工作流 [.github/workflows/desktop-release.yml](.github/workflows/desktop-release.yml)（基于 Node 24）：
+- **推送 `v*` 标签**（如 `v1.1.1`）：自动运行 `npm test`，构建 Windows（x64）与 macOS Universal 安装包并创建/更新对应的 GitHub Release。
+- **手动触发**：可在 **Actions → Desktop Release** 手动选择构建目标（`all` / `macos` / `windows`）及 `mac_runner`，构建完成后从 Artifacts 下载产物。
 
-对外开放前建议通过 Caddy / Nginx 启用 HTTPS（同机反代时设置 `LYRIC_TRUST_PROXY=loopback`），通过 `systemd` 守护 `node server/index.js` 即可在手机 / 平板浏览器访问（支持「添加到主屏幕」）。
+---
 
-## 测试与运维
+## 运行模式与环境变量配置
+
+### 1. 本地模式（默认，`AUTH_MODE=local`）
+
+适用于个人桌面端或本机单人 Web 使用，默认无需登录。如本机 Web 服务需要额外接口保护，可设置 `ADMIN_TOKEN`（调用 `/api` 需携带 `X-Admin-Token` 或 `Authorization: Bearer <token>`）。
+
+### 2. 团队多用户网页模式（`AUTH_MODE=users`）
+
+开启账号密码登录、HttpOnly Cookie 会话（14 天有效期）与登录防爆破限流。首次启动且数据目录不存在 `users.json` 时，必须提供 `INIT_ADMIN_USER` 与 `INIT_ADMIN_PASS` 以创建首位超级管理员。
+
+### 环境变量一览
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `AUTH_MODE` | `local` | 运行模式：`local`（单人免登录）或 `users`（团队多用户登录与 RBAC） |
+| `ADMIN_TOKEN` | 空 | 仅 `AUTH_MODE=local` 生效；设置后需通过请求头验证后访问管理 API |
+| `INIT_ADMIN_USER` | 空 | `AUTH_MODE=users` 首次启动必填，首位超级管理员用户名（2–32 位字母/数字/`._-`） |
+| `INIT_ADMIN_PASS` | 空 | `AUTH_MODE=users` 首次启动必填，首位超级管理员密码（至少 8 位） |
+| `COOKIE_SECURE` | `auto` | 会话 Cookie 的 `Secure` 标记：`auto`（按 HTTPS/反代头自动判断）、`true` 或 `false`；生产 HTTPS 建议设为 `true` |
+| `LYRIC_TRUST_PROXY` | 未启用 | 设为 `loopback` 时信任本机回环反向代理（如 Caddy / Nginx）传入的 `X-Forwarded-*` 头 |
+| `PORT` | `3210` | HTTP 服务监听端口 |
+| `LYRIC_HOST` | `127.0.0.1` | HTTP 服务监听地址 |
+| `LYRIC_DATA_DIR` | `./data` | 数据持久化目录路径（桌面版默认使用系统应用数据目录） |
+| `ALLOW_LOCAL_LLM` | 自动 | 是否允许 LLM 请求访问本机/内网地址（`true` / `false`）；未设置时仅在绑定回环地址且未设 `ADMIN_TOKEN` 时允许 |
+| `LLM_ENDPOINT` | 空 | 默认 OpenAI 兼容 LLM 接口地址（未在界面配置时作为回退） |
+| `LLM_MODEL` | `gpt-4o-mini` | 默认 LLM 模型名称 |
+| `LLM_API_KEY` | 空 | 搭配 `LLM_ENDPOINT` 使用的默认 API Key |
+
+> 服务端对外部署、反向代理、HTTPS 与 `systemd` 守护配置详见 [运行与恢复.md](运行与恢复.md)。
+
+### 角色权限对照表（`AUTH_MODE=users`）
+
+| 能力 / 操作 | 超级管理员 (`super_admin`) | 团体管理员 (`group_admin`) | 审阅 (`reviewer`) | 授权分词成员 (`member` + `canAssignLyrics`) | 普通只读成员 (`member`) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 访问范围 | 全部团体 | 所属团体 | 所属团体（未限团时全团） | 所属团体 | 所属团体 |
+| 歌词编辑、多版本歌割、导入与删除 | 全部 | 本团 | — | — | — |
+| 轻量修正（读音/罗马音/演唱记号/打点） | 全部 | 本团 | 本团 | — | — |
+| 修改成员歌割分配（仅分配、不可删改歌词） | 全部 | 本团 | — | 本团（草稿+冲突检测） | — |
+| 查看歌割历史与 Diff 对比 | 全部 | 本团 | 本团 | 本团 | 本团 |
+| 手动快照、回滚与删除歌割历史 | 全部 | 本团 | — | — | — |
+| 上传/管理服务器 Demo 音轨 | 全部 | 本团 | 仅试听 | 仅试听 | 仅试听 |
+| 批注（含定向私密意见） | 全部 | 本团全部 | 本团可见，维护本人批注 | 仅见全员与发给本人的意见 | 仅见全员与发给本人的意见 |
+| 公开分享链接（创建/重置/撤销） | 全部 | 本团 | — | — | — |
+| 用户与权限管理 | 全部角色 | 本团 `reviewer` / `member` | — | — | — |
+| AI 端点与密钥配置 | 全局 + 各团 | 本团（留空可回退全局） | — | — | — |
+| 打印 / 导出 PDF / PNG | 支持 | 支持 | 支持 | 支持 | 支持 |
+
+---
+
+## 数据存储、备份与恢复
+
+所有业务数据默认保存在 `LYRIC_DATA_DIR`（源码运行默认 `./data`；桌面版默认 Windows 为 `%APPDATA%\Lyric Workbench\data`，macOS 为 `~/Library/Application Support/Lyric Workbench/data`）：
+
+```text
+<LYRIC_DATA_DIR>/
+├── db.json             # 主歌词库（团体、歌曲、词元、多版本歌割、批注、常用词库、设置）
+├── db.json.bak         # 每次写入主库前自动生成的上一版脱敏备份（不含密钥与分享令牌）
+├── users.json          # 多用户模式下的账号与权限数据（AUTH_MODE=users）
+├── sessions.json       # 多用户模式下的会话记录（AUTH_MODE=users）
+├── .llm-secret.json    # 按作用域加密保存的 LLM API Key（Windows 优先 DPAPI，其他环境 AES-256-GCM + .llm-secret.key）
+├── audio/              # 服务器托管的多轨 Demo MP3 音轨（按歌曲 ID 分目录）
+└── assign-history/     # 独立的歌割历史快照文件（按歌曲 ID 分文件）
+```
+
+### 安全与恢复说明
+
+- **单进程写入保护**：同一数据目录同时仅允许一个服务端写入进程持有锁，避免多进程并发写坏数据。
+- **密钥隔离**：LLM API Key 单独加密保存在 `.llm-secret.json`，不会写入 `db.json`、`db.json.bak`、导出备份或浏览器缓存；LLM 请求内置 SSRF 内网拦截、DNS 固定、禁止重定向与密钥脱敏日志。
+- **从备份恢复主库**：若 `db.json` 损坏，请先停止服务并完整备份整个数据目录，再执行恢复脚本（使用自定义 `LYRIC_DATA_DIR` 时请保持环境变量一致）：
 
 ```bash
-# 类型检查 + 生产构建 + 冒烟测试 + 全部单元/集成测试（隔离临时数据目录）
-npm test
-
-# 数据库损坏时从 db.json.bak 手动恢复
 npm run restore-db
 ```
 
-更多运行细节、环境变量、恢复步骤与反代配置见 [运行与恢复.md](运行与恢复.md)。
+更完整的定期备份策略、跨机迁移、会话清理与故障排查步骤见 [运行与恢复.md](运行与恢复.md)。
 
-## 目录结构
+---
+
+## 测试与开发命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `npm run typecheck` | TypeScript 类型检查（`tsc --noEmit`） |
+| `npm run build` | 构建前端生产包至 `dist/` |
+| `npm run test:smoke` | 运行端到端冒烟测试（使用隔离临时数据目录） |
+| `npm test` | 依次执行 `typecheck`、`build`、`test:smoke` 以及 `scripts/*-test.mjs` 全部单元与集成测试 |
+
+### 项目目录概览
 
 ```text
-├── electron/          # Electron 主进程与安全 preload 桥接
-├── server/            # Express API、RBAC 认证、多音轨流式服务、原子存储、分作用域加密密钥库与 LLM 代理
-├── src/               # React 前端（编辑、多版歌割、提词、批阅、分享、多音轨播放器、排版导出与响应式样式）
-├── scripts/           # 图标生成、数据库恢复、冒烟与单元/集成测试
-├── .github/workflows/ # GitHub Actions Win/macOS 桌面端构建工作流
+├── electron/          # Electron 主进程与 preload 桥接
+├── server/            # Express 5 API、RBAC 认证、歌割历史、多音轨流式服务、原子存储、密钥库与 LLM 代理
+├── src/               # React 19 + TypeScript + Vite 7 前端
+├── scripts/           # 开发启动、图标生成、数据库恢复、冒烟与回归测试
+├── deploy/            # 服务器初始化与部署辅助脚本
+├── .github/workflows/ # GitHub Actions Windows / macOS 桌面端构建与发布工作流
 └── electron-builder.yml
 ```
