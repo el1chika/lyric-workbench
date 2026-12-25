@@ -147,6 +147,7 @@ function respond(server, { method, path, headers, body }) {
     }
     case 'PUT /api/groups/g': return json({ rev: ++db.rev, group: body.group, songs: db.songs })
     case 'POST /api/songs/a/comments':
+      db.songs[0].updatedAt = body.createdAt
       db.songs[0].comments.push(body)
       return json({ rev: ++db.rev, comment: body })
     case 'PATCH /api/songs/a/member-assignments':

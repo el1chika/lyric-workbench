@@ -272,6 +272,13 @@ export function useLibrary() {
     }
   }
 
+  // Update only fields acknowledged by the server; never snapshot unsaved UI edits as a baseline.
+  function confirmSongs(update: (song: Song) => Song) {
+    if (userRef.current?.role !== 'group_admin') return
+    const base = baseline.current
+    baseline.current = { ...base, songs: base.songs.map(update) }
+  }
+
   function applySongFromServer(song: Song, rev?: number) {
     if (stale()) return
     const dbBefore = state.current
@@ -279,6 +286,7 @@ export function useLibrary() {
     if (index < 0) return
     const songs = [...dbBefore.songs]
     songs[index] = song
+    confirmSongs(base => base.id === song.id ? song : base)
     const next = { ...dbBefore, songs, rev: continuousRev(rev) }
     song.comments.forEach(comment => known.current.add(comment.id))
     if (activeSong(dbBefore)?.id === song.id) clearHistory()
@@ -842,6 +850,22 @@ export function useLibrary() {
 
   function adoptFresh(fresh: WorkbenchDB) {
     clearTimeout(timer.current)
+    let orphaned = 0
+    for (const key of volatileDrafts.current.keys()) {
+      const [owner, songId, versionId] = JSON.parse(key) as [string, string, string]
+      const song = fresh.songs.find(s => s.id === songId)
+      if (owner === userRef.current?.id && song && (song.assignVersions?.length
+        ? song.assignVersions.some(v => v.id === versionId) : versionId === 'default')) continue
+      volatileDrafts.current.delete(key)
+      // An assignment hash may finish before the next layout effect. Invalidate
+      // its target now so it cannot recreate a draft the user can no longer open.
+      if (draftRef.current.key === key) {
+        draftRef.current = emptyDraftSession('')
+        setDraftState(draftRef.current)
+      }
+      orphaned++
+    }
+    if (orphaned) window.alert('部分歌曲或版本已删除或不再可见，对应的临时歌割草稿无法继续使用。')
     baseline.current = fresh
     known.current = new Set(knownIds(fresh))
     dirtySongIds.current.clear()
@@ -1163,6 +1187,18 @@ export function useLibrary() {
     }
   }
 
+  function confirmComment(songId: string, id: string, comment?: ReviewComment, updatedAt?: string) {
+    confirmSongs(base => {
+      if (base.id !== songId) return base
+      const comments = base.comments.filter(c => c.id !== id)
+      if (comment) {
+        const index = base.comments.findIndex(c => c.id === id)
+        comments.splice(index < 0 ? comments.length : index, 0, comment)
+      }
+      return { ...base, comments, updatedAt: updatedAt ?? comment?.updatedAt ?? comment?.createdAt ?? base.updatedAt }
+    })
+  }
+
   // Scoped direct API actions (used in users mode for group_admin / reviewer, and for order/audio).
   async function saveCommentAction(songId: string, comment: ReviewComment): Promise<ReviewComment> {
     if (authModeRef.current === 'users') {
@@ -1176,6 +1212,7 @@ export function useLibrary() {
         else s.comments.push(res.comment)
       }
       known.current.add(res.comment.id)
+      confirmComment(songId, res.comment.id, res.comment)
       show(next)
       return res.comment
     }
@@ -1204,6 +1241,7 @@ export function useLibrary() {
         if (idx >= 0) s.comments[idx] = res.comment
         else s.comments.push(res.comment)
       }
+      confirmComment(songId, res.comment.id, res.comment)
       show(next)
       return res.comment
     }
@@ -1229,6 +1267,7 @@ export function useLibrary() {
       next.rev = continuousRev(res.rev)
       const s = next.songs.find((x) => x.id === songId)
       if (s) s.comments = s.comments.filter((c) => c.id !== commentId)
+      confirmComment(songId, commentId, undefined, res.songUpdatedAt)
       show(next)
       return
     }
@@ -1281,6 +1320,7 @@ export function useLibrary() {
       if (Array.isArray(res.songs)) {
         const updatedMap = new Map(res.songs.map((s) => [s.id, s]))
         next.songs = next.songs.map((s) => updatedMap.get(s.id) || s)
+        confirmSongs(s => updatedMap.get(s.id) ?? s)
       }
       show(next)
       if (syncSongs && rawSong?.groupId === group.id) clearHistory()
@@ -1383,6 +1423,11 @@ export function useLibrary() {
       try {
         const res = await inSession(() => saveLibraryOrderApi(payload))
         applyServerRev(res.rev)
+        const orders = new Map<string, number>()
+        for (const ids of Object.values(payload.songOrderByGroup ?? {})) {
+          ids.forEach((id, order) => orders.set(id, order))
+        }
+        confirmSongs(s => orders.has(s.id) ? { ...s, order: orders.get(s.id) } : s)
       } catch (err) {
         if (!stale() && state.current === next) show(prev)
         throw err
@@ -1404,12 +1449,13 @@ export function useLibrary() {
     }
   }
 
-  function applyAudioTracks(songId: string, audioTracks: AudioTrack[], rev?: number) {
+  function applyAudioTracks(songId: string, audioTracks: AudioTrack[], rev?: number, songUpdatedAt?: string) {
     if (stale()) return
     const next = structuredClone(state.current)
     next.rev = continuousRev(rev)
     const s = next.songs.find((x) => x.id === songId)
     if (s) s.audioTracks = audioTracks
+    confirmSongs(base => base.id === songId ? { ...base, audioTracks, updatedAt: songUpdatedAt ?? base.updatedAt } : base)
     show(next)
     cacheLocalUpdate()
   }

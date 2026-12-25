@@ -162,3 +162,31 @@ test('accepting the server version in users mode never persists either full libr
   assert.equal(h.lib.conflict, undefined)
   assert.deepEqual([...h.localStorage.writes, ...h.sessionStorage.writes].map(w => w.key), [])
 })
+
+for (const operation of ['order', 'restore', 'comment', 'group']) {
+  test(`confirmed ${operation} changes are part of the baseline on a later cross-song retry`, async t => {
+    const h = await mountLibrary(t)
+    const remote = h.server.db
+    const a = remote.songs[0]
+    if (operation === 'order') {
+      h.once('PUT', '/api/library/order', () => {
+        a.order = 1; remote.songs[1].order = 0
+        return Response.json({ ok: true, rev: ++remote.rev })
+      })
+      await h.lib.reorderLibraryAction({ songOrderByGroup: { g: ['b', 'a'] } })
+    } else if (operation === 'restore') {
+      a.title = 'restored'
+      h.lib.applySongFromServer(structuredClone(a), ++remote.rev)
+    } else if (operation === 'group') {
+      a.members.pop()
+      await h.lib.saveGroupAction(remote.groups[0], false, true)
+    } else {
+      await h.lib.saveCommentAction('a', { ...comment, authorUserId: 'alice' })
+    }
+    remote.songs[1].title = 'someone else'; remote.rev++
+    rename(h)
+    assert.equal(await h.lib.flush(), true)
+    assert.equal(remote.songs[0].title, 'local')
+    assert.equal(remote.songs[1].title, 'someone else')
+  })
+}

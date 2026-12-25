@@ -108,7 +108,7 @@ export interface Workspace {
   deleteGroupAction: (groupId: string) => Promise<void>
   deleteSongAction: (songId: string) => Promise<string>
   reorderLibraryAction: (payload: { groupIds?: string[]; songOrderByGroup?: Record<string, string[]> }) => Promise<void>
-  applyAudioTracks: (songId: string, audioTracks: AudioTrack[], rev?: number) => void
+  applyAudioTracks: (songId: string, audioTracks: AudioTrack[], rev?: number, songUpdatedAt?: string) => void
   applyGroupLlmStatus: (groupId: string, llm: GroupPreset['llm']) => void
 }
 export const Studio = createContext<Workspace>(null!)

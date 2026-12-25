@@ -60,6 +60,7 @@ export function clearCachedDB() {
 }
 
 export function cacheDB(db: WorkbenchDB, pending?: string[]) {
+  let serialized: string | undefined
   try {
     const safe = {
       ...db,
@@ -67,7 +68,7 @@ export function cacheDB(db: WorkbenchDB, pending?: string[]) {
       groups: db.groups.map(group => group.llm ? { ...group, llm: { ...group.llm, apiKey: '' } } : group),
       settings: { ...db.settings, llm: { ...db.settings.llm, apiKey: '' } },
     }
-    const serialized = JSON.stringify({ db: safe, pending })
+    serialized = JSON.stringify({ db: safe, pending })
     if (pending !== undefined) {
       // Keep unpublished content and its replay metadata together, in this tab only.
       sessionStorage.setItem(pendingKey, serialized)
@@ -80,8 +81,10 @@ export function cacheDB(db: WorkbenchDB, pending?: string[]) {
     return true
   } catch {
     // A confirmed save is authoritative even if the shared offline cache is full.
-    if (pending === undefined) clearPaint()
-    invalidatePaint()
+    if (pending === undefined) {
+      try { sessionStorage.removeItem(pendingKey) } catch {}
+      clearPaint(serialized) // The private journal can still pin this exact base.
+    } else invalidatePaint()
     return false
   }
 }
@@ -483,7 +486,7 @@ export async function updateCommentApi(
 export async function deleteCommentApi(
   songId: string,
   commentId: string
-): Promise<{ ok: boolean; rev: number }> {
+): Promise<{ ok: boolean; rev: number; songUpdatedAt?: string }> {
   const res = await adminFetch(
     `/api/songs/${encodeURIComponent(songId)}/comments/${encodeURIComponent(commentId)}`,
     {
@@ -528,7 +531,7 @@ export function uploadSongAudioApi(
   songId: string,
   file: File,
   opts: { label?: string; isDefault?: boolean; onProgress?: (pct: number) => void } = {}
-): Promise<{ track: AudioTrack; audioTracks: AudioTrack[]; rev: number }> {
+): Promise<{ track: AudioTrack; audioTracks: AudioTrack[]; rev: number; songUpdatedAt?: string }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', `/api/songs/${encodeURIComponent(songId)}/audio`)
@@ -556,7 +559,7 @@ export function uploadSongAudioApi(
         reject(new Error(String(data.error || `上传失败（HTTP ${xhr.status}）`)))
         return
       }
-      resolve(data as { track: AudioTrack; audioTracks: AudioTrack[]; rev: number })
+      resolve(data as { track: AudioTrack; audioTracks: AudioTrack[]; rev: number; songUpdatedAt?: string })
     }
     xhr.onerror = () => reject(new Error('网络错误，音频上传失败'))
     xhr.ontimeout = () => reject(new Error('上传或转码超时，请重试'))
@@ -568,7 +571,7 @@ export async function updateSongAudioApi(
   songId: string,
   trackId: string,
   patch: { label?: string; isDefault?: boolean }
-): Promise<{ track: AudioTrack; audioTracks: AudioTrack[]; rev: number }> {
+): Promise<{ track: AudioTrack; audioTracks: AudioTrack[]; rev: number; songUpdatedAt?: string }> {
   const res = await adminFetch(
     `/api/songs/${encodeURIComponent(songId)}/audio/${encodeURIComponent(trackId)}`,
     {
@@ -586,7 +589,7 @@ export async function updateSongAudioApi(
 export async function deleteSongAudioApi(
   songId: string,
   trackId: string
-): Promise<{ ok: boolean; audioTracks: AudioTrack[]; rev: number }> {
+): Promise<{ ok: boolean; audioTracks: AudioTrack[]; rev: number; songUpdatedAt?: string }> {
   const res = await adminFetch(
     `/api/songs/${encodeURIComponent(songId)}/audio/${encodeURIComponent(trackId)}`,
     {

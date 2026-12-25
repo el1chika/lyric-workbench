@@ -2279,7 +2279,7 @@ function AudioTracksModal({ close }: Close) {
         isDefault: asDefault || tracks.length === 0,
         onProgress: (pct) => setProgress(pct),
       })
-      applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+      applyAudioTracks(rawSong.id, res.audioTracks, res.rev, res.songUpdatedAt)
       setFile(null)
       setLabel('')
       setAsDefault(false)
@@ -2310,7 +2310,7 @@ function AudioTracksModal({ close }: Close) {
                   setBusyTrackId(t.id)
                   try {
                     const res = await updateSongAudioApi(rawSong.id, t.id, { label: editingLabel.trim() })
-                    applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+                    applyAudioTracks(rawSong.id, res.audioTracks, res.rev, res.songUpdatedAt)
                     setEditingId(null)
                     notify('已更新音轨标签')
                   } catch (error) {
@@ -2359,7 +2359,7 @@ function AudioTracksModal({ close }: Close) {
                         setBusyTrackId(t.id)
                         try {
                           const res = await updateSongAudioApi(rawSong.id, t.id, { isDefault: true })
-                          applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+                          applyAudioTracks(rawSong.id, res.audioTracks, res.rev, res.songUpdatedAt)
                           notify(`已将「${t.label}」设为默认音轨`)
                         } catch (error) {
                           setErr((error as Error).message)
@@ -2390,7 +2390,7 @@ function AudioTracksModal({ close }: Close) {
                       setBusyTrackId(t.id)
                       try {
                         const res = await deleteSongAudioApi(rawSong.id, t.id)
-                        applyAudioTracks(rawSong.id, res.audioTracks, res.rev)
+                        applyAudioTracks(rawSong.id, res.audioTracks, res.rev, res.songUpdatedAt)
                         notify('已删除音轨')
                       } catch (error) {
                         setErr((error as Error).message)

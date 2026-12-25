@@ -259,3 +259,15 @@ test('confirmed paint never replays when only shared cache is full', async t => 
   assert.equal(Boolean(recovered.lib.conflict), false)
   assert.deepEqual(token(recovered.lib.db.songs[0]).assign, ['m1'])
 })
+
+test('full shared cache does not disable the next private stroke after a confirmed save', async t => {
+  const { mountLibrary } = await import('./library-harness.mjs')
+  const localStorage = storage()
+  const h = await mountLibrary(t, { role: 'local', localStorage })
+  h.lib.paintSong(song => { token(song).assign = ['m1'] }, 'drag')
+  localStorage.limit = 0
+  assert.equal(await h.lib.flush(), true)
+  h.lib.paintSong(song => { token(song).assign = ['m2'] }, 'next')
+  const recovered = await mountLibrary(t, { role: 'local', db: h.server.db, sessionStorage: h.sessionStorage, localStorage })
+  assert.deepEqual(token(recovered.lib.db.songs[0]).assign, ['m2'])
+})

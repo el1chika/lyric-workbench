@@ -268,3 +268,23 @@ test('write requests state which signed-in account owns this tab', async t => {
   await h.lib.logout()
   assert.deepEqual(writes(h).map(r => r.headers.get('x-workbench-user')), ['alice', 'alice'])
 })
+
+for (const removed of ['song', 'version']) {
+  test(`member is warned and may exit if a volatile draft loses its ${removed}`, async t => {
+    const h = await mountLibrary(t, { role: 'member' })
+    h.localStorage.setItem = () => { throw Error('quota') }
+    h.lib.updateMemberDraftAssignments(map => { map.t1 = ['m1'] })
+    if (removed === 'song') h.server.db.songs.shift()
+    else {
+      const song = h.server.db.songs[0]
+      song.assignVersions[0].id = 'replacement'
+      song.activeAssignVersionId = 'replacement'
+    }
+    h.server.db.rev++
+    h.emit('focus'); await h.settle()
+    assert.ok(h.alerts.length, 'unavailable draft must not disappear silently')
+    assert.equal(h.emit('beforeunload').defaultPrevented, false)
+    await h.lib.logout()
+    assert.equal(h.lib.login, true)
+  })
+}

@@ -881,7 +881,7 @@ app.delete('/api/songs/:id/comments/:commentId', (req, res) => {
   if (req.user.role === 'reviewer' && comment.authorUserId !== req.user.id) return forbidden(res)
   song.comments = song.comments.filter((row) => row !== comment)
   touchSong(song)
-  res.json({ ok: true, rev: commitLibrary(db) })
+  res.json({ ok: true, rev: commitLibrary(db), songUpdatedAt: song.updatedAt })
 })
 
 const vocalMarks = new Set(['breath', 'break', 'sustain', 'emphasis', 'whisper'])
@@ -952,7 +952,7 @@ app.post('/api/songs/:id/audio', async (req, res) => {
       if (!readDB().songs.find((row) => row.id === id)?.audioTracks?.some((row) => row.id === track.id)) audio.deleteTrackFile(id, track.id)
       throw error
     }
-    res.status(201).json({ ok: true, rev, track, audioTracks })
+    res.status(201).json({ ok: true, rev, track, audioTracks, songUpdatedAt: song.updatedAt })
   } finally { pending.cleanup() }
 })
 
@@ -978,7 +978,7 @@ app.patch('/api/songs/:id/audio/:trackId', (req, res) => {
     if (next) chooseDefault(song.audioTracks, next.id)
   }
   touchSong(song)
-  res.json({ ok: true, rev: commitLibrary(db), track, audioTracks: song.audioTracks })
+  res.json({ ok: true, rev: commitLibrary(db), track, audioTracks: song.audioTracks, songUpdatedAt: song.updatedAt })
 })
 
 app.delete('/api/songs/:id/audio/:trackId', (req, res) => {
@@ -990,7 +990,7 @@ app.delete('/api/songs/:id/audio/:trackId', (req, res) => {
   touchSong(song)
   const rev = commitLibrary(db)
   audio.deleteTrackFile(song.id, track.id)
-  res.json({ ok: true, rev, audioTracks: song.audioTracks })
+  res.json({ ok: true, rev, audioTracks: song.audioTracks, songUpdatedAt: song.updatedAt })
 })
 
 app.get('/api/songs/:id/audio/:trackId', async (req, res) => {
