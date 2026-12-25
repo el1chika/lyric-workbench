@@ -168,6 +168,7 @@ test('manual translations prefer exact matches, then unambiguous positional alig
   assert.throws(() => parseLrc(raw, '[00:03]不匹配'), /译文/)
   assert.throws(() => parseLrc(raw, '译一\n译二\n多余'), /译文/)
   assert.throws(() => parseLrc(raw, '[00:02]译二\n无时间'), /译文/)
+  assert.throws(() => parseLrc(raw, '[00:01]译一\n[01:30]相差太远'), /译文/)
 })
 
 test('a third occurrence inside a multi-label line makes a bilingual-looking pair ambiguous', () => {

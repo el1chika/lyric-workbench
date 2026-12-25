@@ -78,6 +78,7 @@ import {
   requestLlmReview,
   requestLlmStructure,
   saveLlmKey,
+  StructureError,
   submitSharedComment,
   testLlmConnection,
   tokenizeLines,
@@ -196,6 +197,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
   const detectedLanguage = useMemo(() => detectSongLanguage(source), [source])
   const effectiveLanguage: SongLanguage = langChoice === 'auto' ? detectedLanguage : langChoice
   const [error, fail] = useState(''),
+    [canRetryRules, setCanRetryRules] = useState(false),
     [loading, load] = useState(false)
   const [structuring, setStructuring] = useState(false)
   const [proposal, setProposal] = useState<StructureProposal | null>(null)
@@ -222,6 +224,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
     const reqId = ++proposalReqRef.current
     setStructuring(false)
     fail('')
+    setCanRetryRules(false)
     load(true)
     try {
       const text = await parseUploadedFile(file)
@@ -229,6 +232,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
       lyrics(text)
       setProposal(null)
       setShowRaw(true)
+      name((prev) => (prev?.trim() ? prev : undefined))
       setFileTitle(file.name.replace(/\.[^.]+$/, ''))
     } catch (e) {
       if (reqId !== proposalReqRef.current) return
@@ -247,6 +251,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
     const snapSource = source
     const snapTranslation = translation
     fail('')
+    setCanRetryRules(false)
     setStructuring(true)
     const isCurrent = () =>
       reqId === proposalReqRef.current &&
@@ -269,12 +274,17 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
       setShowRaw(false)
     } catch (e) {
       if (!isCurrent()) return
-      if (mode === 'rules') {
+      const inputError = e instanceof StructureError && (e.status === 413 || e.code === 'LRC_ALIGNMENT')
+      if (inputError) {
+        setCanRetryRules(false)
+        fail(e.message)
+      } else if (mode === 'rules') {
         const local = offlineProposal(snapSource, snapTranslation, fail)
         if (!local) return
         setProposal(local)
         setShowRaw(false)
       } else {
+        setCanRetryRules(true)
         fail((e as Error).message + '（可点击“离线规则整理”继续）')
       }
     } finally {
@@ -390,7 +400,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
       {error && (
         <div className="flex wrap">
           <p className="error">{error}</p>
-          {source.trim() && (
+          {canRetryRules && source.trim() && (
             <button
               type="button"
               className="border structMiniBtn"

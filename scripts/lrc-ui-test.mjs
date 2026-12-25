@@ -52,7 +52,13 @@ function mount(t, existingSong) {
   t.mock.method(globalThis, 'fetch', async (path, init) => {
     const body = JSON.parse(init.body)
     if (path === '/api/parse-file') return Response.json({text: Buffer.from(body.contentBase64, 'base64').toString()})
-    if (path === '/api/llm-structure') return Response.json(parseStructureByRules(body.lyrics, body.translation))
+    if (path === '/api/llm-structure') {
+      try {
+        return Response.json(parseStructureByRules(body.lyrics, body.translation))
+      } catch (err) {
+        return Response.json({ error: err.message, code: err.name === 'LrcAlignmentError' ? 'LRC_ALIGNMENT' : undefined }, { status: err instanceof RangeError ? 413 : 400 })
+      }
+    }
     if (path === '/api/tokenize') return Response.json({ lines: body.lines.map(surface => [{ surface }]) })
     throw Error(`Unexpected request: ${path}`)
   })
@@ -106,6 +112,27 @@ test('pasted LRC honors a manual title and editable preview translations without
   const [song] = ui.db.songs
   assert.equal(song.title, '人工歌名')
   assert.deepEqual(song.sections.flatMap(s => s.lines.map(l => [l.timestamp, l.translation])), [[0, '手动校对'], [12.345, '早上好']])
+})
+
+test('clearing a typed title lets a subsequent upload refill metadata title', async t => {
+  const ui = mount(t)
+  const title = Array.from(ui.host.getElementsByTagName('input')).find(input => input.getAttribute('placeholder') === '输入歌名')
+  title.type = 'text'
+  await ui.type(title, '临时')
+  await ui.type(title, '')
+  await ui.upload(sample)
+  await ui.save()
+  assert.equal(ui.db.songs[0].title, '测试歌名')
+})
+
+test('alignment errors do not suggest retrying with offline rules', async t => {
+  const ui = mount(t)
+  const [rawBox, cnBox] = Array.from(ui.host.getElementsByTagName('textarea'))
+  await ui.type(rawBox, '[00:01]Uno\n[00:02]Dos')
+  await ui.type(cnBox, '[00:03]不匹配')
+  await ui.click('智能整理')
+  assert.match(ui.host.textContent, /译文与原词的行数或时间码不匹配/)
+  assert.doesNotMatch(ui.host.textContent, /改用离线规则整理|离线规则整理/)
 })
 
 test('a replacement upload refreshes automatic metadata instead of keeping the first file title', async t => {

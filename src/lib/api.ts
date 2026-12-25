@@ -782,6 +782,13 @@ export async function clearLlmLogs(): Promise<void> {
   await adminFetch('/api/llm-logs', { method: 'DELETE' })
 }
 
+export class StructureError extends Error {
+  constructor(message: string, public status?: number, public code?: string) {
+    super(message)
+    this.name = 'StructureError'
+  }
+}
+
 export async function requestLlmStructure(payload: {
   lyrics: string
   translation?: string
@@ -796,7 +803,7 @@ export async function requestLlmStructure(payload: {
   })
   const data = await res.json().catch(() => ({}))
   if (!res.ok) {
-    throw new Error(data.error || '段落整理失败')
+    throw new StructureError(data.error || '段落整理失败', res.status, typeof data.code === 'string' ? data.code : undefined)
   }
   return data as StructureProposal
 }

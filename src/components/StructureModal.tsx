@@ -14,7 +14,7 @@ import type { SectionKind, SongLanguage } from '../types'
 import { songHtmlLang } from '../lib/language'
 import { kindLabels, linesOf, textOf } from '../lib/song'
 import { formatLrcTime } from '../lib/kana'
-import { requestLlmStructure, tokenizeLines } from '../lib/api'
+import { requestLlmStructure, StructureError, tokenizeLines } from '../lib/api'
 import {
   analyzeStructureDiff,
   applyStructureToSong,
@@ -317,6 +317,7 @@ export function StructureModal({ close }: { close: () => void }) {
   const [loading, setLoading] = useState(false)
   const [applying, setApplying] = useState(false)
   const [error, setError] = useState('')
+  const [canRetryRules, setCanRetryRules] = useState(false)
   const [showRaw, setShowRaw] = useState(true)
   const mountedRef = useRef(true)
   const reqSeqRef = useRef(0)
@@ -343,6 +344,7 @@ export function StructureModal({ close }: { close: () => void }) {
     setLoading(false)
     setProposal(null)
     setError('')
+    setCanRetryRules(false)
     setShowRaw(true)
   }
 
@@ -374,6 +376,7 @@ export function StructureModal({ close }: { close: () => void }) {
     }
     setProposal(null)
     setError('')
+    setCanRetryRules(false)
     setLoading(true)
     try {
       const result = await requestLlmStructure({
@@ -391,12 +394,17 @@ export function StructureModal({ close }: { close: () => void }) {
       setShowRaw(false)
     } catch (e) {
       if (isStale()) return
-      if (mode === 'rules') {
+      const inputError = e instanceof StructureError && (e.status === 413 || e.code === 'LRC_ALIGNMENT')
+      if (inputError) {
+        setCanRetryRules(false)
+        setError(e.message)
+      } else if (mode === 'rules') {
         const local = offlineProposal(snapshot.raw, snapshot.cn, setError)
         if (!local) return
         setProposal(local)
         setShowRaw(false)
       } else {
+        setCanRetryRules(true)
         setError((e as Error).message + '（可点击“离线规则整理”继续）')
       }
     } finally {
@@ -548,14 +556,16 @@ export function StructureModal({ close }: { close: () => void }) {
           <p className="error" role="alert">
             {error}
           </p>
-          <button
-            type="button"
-            className="border structMiniBtn"
-            disabled={loading || applying || !lyrics.trim()}
-            onClick={() => void generate('rules')}
-          >
-            改用离线规则整理
-          </button>
+          {canRetryRules && (
+            <button
+              type="button"
+              className="border structMiniBtn"
+              disabled={loading || applying || !lyrics.trim()}
+              onClick={() => void generate('rules')}
+            >
+              改用离线规则整理
+            </button>
+          )}
         </div>
       )}
 

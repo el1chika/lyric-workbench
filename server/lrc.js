@@ -114,6 +114,7 @@ function expand(rows, offset) {
 export class LrcAlignmentError extends Error {
   constructor() {
     super('译文与原词的行数或时间码不匹配，请核对后重试。')
+    this.name = 'LrcAlignmentError'
   }
 }
 
@@ -155,7 +156,12 @@ function alignManual(raw, manual, offset, translationOffset) {
   })
   // Missing tags and small differences are safe by position only if no exact match disagrees.
   if (unmatched.length && (reordered || supplied.length !== targets.length)) throw new LrcAlignmentError()
-  for (const i of unmatched) targets[i].cn = supplied[i].jp
+  for (const i of unmatched) {
+    const t1 = targets[i].timestamp
+    const t2 = supplied[i].timestamp
+    if (t1 !== undefined && t2 !== undefined && Math.abs(t1 - t2) > 2) throw new LrcAlignmentError()
+    targets[i].cn = supplied[i].jp
+  }
   return rows
 }
 

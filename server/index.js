@@ -1718,7 +1718,7 @@ app.post('/api/llm-structure', llmAccess, async (req, res) => {
       prepared = parseLrc(lyrics, translation, parseSectionHeader)
       offline = parseStructureByRules(lyrics, translation, prepared)
     } catch (error) {
-      if (error instanceof LrcAlignmentError) return res.status(400).json({ error: error.message })
+      if (error instanceof LrcAlignmentError) return res.status(400).json({ error: error.message, code: 'LRC_ALIGNMENT' })
       if (error instanceof RangeError) return res.status(413).json({ error: error.message })
       throw error
     }
