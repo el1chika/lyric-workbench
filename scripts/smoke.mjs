@@ -271,7 +271,13 @@ try {
   assert.ok(pruned.added.length > 0 && pruned.added.every((entry) => entry.comment.id !== guest.comment.id))
   db = await json('db')
   assert.ok(db.songs[0].comments.every((entry) => entry.id !== guest.comment.id))
-  console.log('PASS deep DB/song validation, guest merges, editor deletions, and song revisions')
+  // Local clients can still omit a baseline, but an explicit stale condition must fail.
+  await json('custom-dict', 409, { customDict: [] }, { 'x-library-rev': String(stale.rev) }, 'PUT')
+  const localDict = await json('custom-dict', 200, { customDict: db.customDict }, {}, 'PUT')
+  assert.equal(localDict.rev, db.rev + 1)
+  db = await json('db')
+  assert.deepEqual(db.customDict, localDict.customDict)
+  console.log('PASS deep DB/song validation, guest merges, editor deletions, song and dictionary revisions')
 
   model.listen(0, '127.0.0.1')
   await once(model, 'listening')

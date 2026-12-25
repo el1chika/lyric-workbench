@@ -435,6 +435,10 @@ function checkSongRevision(req, res, rev) {
   const header = req.get('x-library-rev')
   const headerRev = header === undefined ? undefined : /^\d+$/.test(header) ? Number(header) : NaN
   const bodyRev = req.body?.rev
+  if (req.user.role === 'group_admin' && bodyRev === undefined && headerRev === undefined) {
+    res.status(428).json({ error: '缺少曲库版本，请先备份未保存的修改，再刷新页面后重试。' })
+    return false
+  }
   if ([bodyRev, headerRev].some((value) => value !== undefined && (!Number.isSafeInteger(value) || value < 0))) {
     res.status(400).json({ error: 'Invalid library revision' })
     return false

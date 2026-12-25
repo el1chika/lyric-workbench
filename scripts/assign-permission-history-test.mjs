@@ -231,13 +231,14 @@ test('assignment permission and history HTTP routes', async (t) => {
       baseAssignmentsHash: hashAssignments(initial.assignVersions[0].assignments),
       baseVersionUpdatedAt: initial.assignVersions[0].updatedAt,
     }
-    const edited = await storedSong(id)
+    const { data: baseline } = await api('GET', '/db', manager)
+    const edited = baseline.songs.find((song) => song.id === id)
     tokens(edited)[0].assign = ['ALL']
     delete tokens(edited)[1].assign
     tokens(edited).pop()
     edited.members = [members[0]]
     edited.comments = [vocalComment]
-    const { data: updated } = await api('PUT', `/songs/${id}`, manager, edited)
+    const { data: updated } = await api('PUT', `/songs/${id}`, manager, { ...edited, rev: baseline.rev })
     const conflict = await save(id, member, draft, 409)
     assert.equal(conflict.code, 'ASSIGN_CONFLICT')
     assert.equal(conflict.rev, updated.rev)
@@ -322,7 +323,8 @@ test('assignment permission and history HTTP routes', async (t) => {
     await deleteSnapshot(id, manager, duplicate.id)
     await deleteSnapshot(id, manager, duplicate.id, 404)
     assert.equal(JSON.parse(await readFile(historyFile(id), 'utf8')).version, 1)
-    await api('DELETE', route, manager)
+    const { data: beforeDelete } = await api('GET', '/db', manager)
+    await api('DELETE', route, manager, { rev: beforeDelete.rev })
     await assert.rejects(stat(historyFile(id)), { code: 'ENOENT' })
     await history(id, root, '', 404)
   })
@@ -354,7 +356,8 @@ test('assignment permission and history HTTP routes', async (t) => {
     assert.equal(saved.changedCount, 3)
     assert.deepEqual(tokens(await storedSong(id))[0].assign, ['b'])
     assert.equal(Object.hasOwn(saved, 'snapshot'), false)
-    await api('DELETE', route, manager)
+    const { data: beforeDelete } = await api('GET', '/db', manager)
+    await api('DELETE', route, manager, { rev: beforeDelete.rev })
     await assert.rejects(stat(historyFile(id)), { code: 'ENOENT' })
     assert.equal(await storedSong(id), undefined)
   })

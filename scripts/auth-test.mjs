@@ -133,7 +133,8 @@ test('users mode sessions, RBAC, private comments, atomic edits and scoped LLM',
     sections: [{ id: 'section', code: 'A', label: 'A', kind: 'verse', lines: [{ id: 'line', code: 'A1', tokens: [{ id: 'tok', surface: '歌', assign: ['a'] }] }] }],
     comments: [], activeAssignVersionId: 'version', assignVersions: [{ id: 'version', name: 'Original', createdAt: time, updatedAt: time, assignments: { tok: ['a'] }, marks: {} }],
   }
-  await api('PUT', '/songs/song-a', supervisor, song)
+  const initial = (await api('GET', '/db', supervisor)).data
+  await api('PUT', '/songs/song-a', supervisor, { ...song, rev: initial.rev })
   await api('PUT', '/songs/song-b', root, { ...song, id: 'song-b', groupId: other })
   await api('PUT', '/songs/song-b', supervisor, { ...song, id: 'song-b' }, 403)
   await api('PUT', '/songs/song-a', supervisor, { ...song, groupId: other }, 403)
@@ -141,8 +142,43 @@ test('users mode sessions, RBAC, private comments, atomic edits and scoped LLM',
   await api('PUT', '/library/order', supervisor, { groupIds: [group] }, 403)
   await api('PUT', '/library/order', supervisor, { songOrderByGroup: { [other]: ['song-b'] } }, 403)
   await api('PUT', '/library/order', supervisor, { songOrderByGroup: { [group]: ['song-a'] } })
-  await api('PUT', '/custom-dict', supervisor, { customDict: [{ surface: '歌', reading: 'うた' }] })
+  const beforeDict = (await api('GET', '/db', supervisor)).data
+  await api('PUT', '/custom-dict', supervisor, { customDict: [{ surface: '歌', reading: 'うた' }], rev: beforeDict.rev })
   await api('PUT', '/custom-dict', review, { customDict: [] }, 403)
+  await t.test('group_admin requires a write baseline', async () => {
+    const read = async () => (await api('GET', '/db', supervisor)).data
+    const before = await read()
+    const stale = { 'x-library-rev': String(before.rev - 1) }
+    const edited = { ...song, title: 'Unconfirmed edit' }
+    for (const [method, path, body] of [
+      ['PUT', '/songs/song-a', edited],
+      ['DELETE', '/songs/song-a'],
+      ['PUT', '/custom-dict', { customDict: [] }],
+    ]) {
+      const missing = await api(method, path, supervisor, body, 428)
+      assert.match(missing.data.error, /刷新/)
+      await api(method, path, supervisor, body, 400, { 'x-library-rev': 'bad' })
+      await api(method, path, supervisor, { ...body, rev: null }, 400)
+      const conflict = await api(method, path, supervisor, body, 409, stale)
+      assert.equal(conflict.data.rev, before.rev)
+    }
+    await api('PUT', '/songs/song-b', supervisor, { ...edited, id: 'song-b' }, 403, stale)
+    await api('DELETE', '/songs/song-b', supervisor, undefined, 403, stale)
+    assert.deepEqual(await read(), before)
+
+    const draft = { ...song, id: 'baseline-song' }
+    const path = `/songs/${draft.id}`
+    await api('PUT', path, supervisor, draft, 428)
+    const created = (await api('PUT', path, supervisor, draft, 200, { 'x-library-rev': String(before.rev) })).data
+    assert.equal(created.rev, before.rev + 1)
+    await api('PUT', path, supervisor, { ...draft, title: 'Duplicate', rev: before.rev }, 409)
+    const current = await read()
+    assert.equal(current.rev, created.rev)
+    assert.equal(current.songs.find(({ id }) => id === draft.id).title, draft.title)
+    const deleted = (await api('DELETE', path, supervisor, undefined, 200, { 'x-library-rev': String(current.rev) })).data
+    await api('PUT', path, supervisor, { ...draft, rev: current.rev }, 409)
+    assert.deepEqual(await read(), { ...before, rev: deleted.rev })
+  })
   for (const cookie of [review, a]) await api('POST', '/songs/song-a/share', cookie, {}, 403)
   const token = (await api('POST', '/songs/song-a/share', supervisor, {})).data.shareToken
   const addNote = async (cookie, body, targets, expected = 201) => (await api('POST', '/songs/song-a/comments', cookie, { lineId: 'line', body, targetMemberIds: targets, authorUserId: 'spoof' }, expected)).data.comment

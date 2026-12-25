@@ -168,6 +168,7 @@ test('streaming audio: upload, authorization, caps, byte ranges and disk cleanup
   const remaining = (await api('DELETE', `${route}/${last.id}`, manager)).data.audioTracks
   assert.equal(remaining.filter((row) => row.isDefault).length, 1)
   await assert.rejects(stat(onDisk(last.id)), { code: 'ENOENT' })
-  await api('DELETE', `/songs/${useSong}`, manager)
+  const { data: beforeDelete } = await api('GET', '/db', manager)
+  await api('DELETE', `/songs/${useSong}`, manager, { rev: beforeDelete.rev })
   await assert.rejects(stat(join(dir, 'audio', useSong)), { code: 'ENOENT' })
 })
