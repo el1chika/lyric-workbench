@@ -1,11 +1,13 @@
 import type { CustomDictEntry, LyricLine, LyricSection, SectionKind, Song, Token } from '../types'
 import { containsKanji } from './kana'
+import { parseLrc } from '../../server/lrc.js'
 import { kindLabels, linesOf, renumber, retokenize, textOf, uid } from './song'
 import { remapAssignVersions, syncActiveVersionFromTokens } from './assignVersions'
 
 export interface ProposedLine {
   jp: string
   cn: string
+  timestamp?: number
 }
 
 export interface ProposedSection {
@@ -300,8 +302,9 @@ export function parseStructureByRules(rawLyrics: string, rawTranslation = ''): S
       .split('\n')
       .map((l) => l.trim())
 
-  const original = splitLines(rawLyrics)
-  const translated = rawTranslation ? splitLines(rawTranslation) : []
+  const lrc = parseLrc(rawLyrics, rawTranslation, parseSectionHeader)
+  const original = lrc.isLrc ? lrc.rows.map(row => row.jp) : splitLines(rawLyrics)
+  const translated = !lrc.isLrc && rawTranslation ? splitLines(rawTranslation) : []
 
   const originalHeaders = new Set(original.filter((l) => l && parseSectionHeader(l)))
   const isTranslationHeader = (line: string) => {
@@ -349,12 +352,13 @@ export function parseStructureByRules(rawLyrics: string, rawTranslation = ''): S
     return created
   }
 
-  for (const row of original) {
+  for (const [index, row] of original.entries()) {
     if (!row) {
       if (current && current.lines.length) current = null
       continue
     }
-    const header = parseSectionHeader(row)
+    const prepared = lrc.rows[index]
+    const header = prepared?.timestamp === undefined ? parseSectionHeader(row) : null
     if (header) {
       recognizedHeaders++
       if (current && current.lines.length === 0) sections.pop()
@@ -362,7 +366,7 @@ export function parseStructureByRules(rawLyrics: string, rawTranslation = ''): S
       continue
     }
     if (!current) current = startSection(null)
-    current.lines.push({
+    current.lines.push(prepared ?? {
       jp: row,
       cn: (alignedCn[lineIdx] || '').trim(),
     })
@@ -385,7 +389,8 @@ export function parseStructureByRules(rawLyrics: string, rawTranslation = ''): S
   const alignedCount = withColumns.reduce((n, s) => n + s.lines.filter((l) => l.cn).length, 0)
   const noteParts = [`离线规则已整理为 ${withColumns.length} 个段落、${totalLines} 行歌词`]
   if (recognizedHeaders > 0) noteParts.push(`识别 ${recognizedHeaders} 处段落标记`)
-  if (rawTranslation.trim()) {
+  if (lrc.pairedCount) noteParts.push(`已配对 ${lrc.pairedCount} 行同时间译文`)
+  if (!lrc.isLrc && rawTranslation.trim()) {
     const rawCnCount = flatCnMatch ? translated.filter(Boolean).length : cnNoHeaders.filter(Boolean).length
     if (rawCnCount !== totalLines) {
       noteParts.push(`已对齐 ${alignedCount} 行中文译文（译文共 ${rawCnCount} 行，建议核对）`)
@@ -953,6 +958,7 @@ function buildStructurePlan(
         claimedIds.add(orig.id)
         touchedSourceIds.add(hit.id)
         orig.translation = cn
+        if (pl.timestamp !== undefined) orig.timestamp = pl.timestamp
         if (plan.textChanged) {
           modifiedCount++
           orig.isEnglish = /^[\x20-\x7e]+$/.test(pl.jp)
@@ -971,7 +977,7 @@ function buildStructurePlan(
           }
           if (lineHasAssign(orig)) assignedSourceIds.add(hit.id)
         }
-        if (orig.timestamp !== undefined) timestampSourceIds.add(hit.id)
+        if (hit.timestamp !== undefined && orig.timestamp === hit.timestamp) timestampSourceIds.add(hit.id)
         lineMatches.set(mapKey, {
           status: 'exact',
           sourceLines: [hit],
@@ -1001,7 +1007,7 @@ function buildStructurePlan(
           code: '',
           tokens: sliced.length ? sliced : (fresh || fallbackTokens(pl.jp)).map((t) => ({ ...t, id: uid() })),
           translation: cn,
-          timestamp: firstClaim ? parent.timestamp : undefined,
+          timestamp: pl.timestamp ?? (firstClaim ? parent.timestamp : undefined),
           gapBefore: firstClaim ? parent.gapBefore : undefined,
           isEnglish: /^[\x20-\x7e]+$/.test(pl.jp),
         }
@@ -1017,7 +1023,7 @@ function buildStructurePlan(
           for (const [oldId, ids] of assignOrigin) pushIds(planTokenMap, oldId, ids)
           for (const [oldId, ids] of markOrigin) pushIds(planMarkMap, oldId, ids)
         }
-        if (firstClaim && parent.timestamp !== undefined) timestampSourceIds.add(parent.id)
+        if (firstClaim && parent.timestamp !== undefined && line.timestamp === parent.timestamp) timestampSourceIds.add(parent.id)
         for (const tok of line.tokens) {
           if (tok.assign?.length && tokenToSource.has(tok.id)) assignedSourceIds.add(parent.id)
         }
@@ -1056,13 +1062,13 @@ function buildStructurePlan(
             }
           })
         )
-        const tsSource = sources.find((p) => p.timestamp !== undefined)
+        const tsSource = sources.find((p) => p.timestamp !== undefined && (pl.timestamp === undefined || p.timestamp === pl.timestamp))
         const line: LyricLine = {
           id: lineId,
           code: '',
           tokens: combinedTokens,
           translation: cn,
-          timestamp: tsSource?.timestamp,
+          timestamp: pl.timestamp ?? tsSource?.timestamp,
           gapBefore: primary.gapBefore,
           isEnglish: /^[\x20-\x7e]+$/.test(pl.jp),
         }
@@ -1097,13 +1103,14 @@ function buildStructurePlan(
         code: '',
         tokens: (fresh || fallbackTokens(pl.jp)).map((t) => ({ ...t, id: uid() })),
         translation: cn,
+        timestamp: pl.timestamp,
         isEnglish: /^[\x20-\x7e]+$/.test(pl.jp),
       }
       lineMatches.set(mapKey, {
         status: 'new',
         sourceLines: [],
         cnChanged: false,
-        hasTimestamp: false,
+        hasTimestamp: line.timestamp !== undefined,
         hasAssign: false,
         commentCount: 0,
       })
@@ -1195,6 +1202,7 @@ export function buildSectionsFromProposal(
           tokens: fresh.map((t) => ({ ...t, id: uid() })),
           isEnglish: /^[\x20-\x7e]+$/.test(pl.jp),
           translation: pl.cn.trim() || undefined,
+          timestamp: pl.timestamp,
         }
       }),
     }))

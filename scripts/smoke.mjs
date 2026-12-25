@@ -442,6 +442,20 @@ try {
   assert.equal(aiRes.sections[0].code, '1A')
   assert.equal(aiRes.sections[1].code, '1C')
   assert.equal(aiRes.sections[1].lines[0].cn, '奔向未来')
+  const timedInput = await parse('sample.LRC', '\uFEFF[ti:测试]\r\n[00:00.00]新しい季節は青春だ\r\n[00:00.00]新的季节是青春\r\n[00:12.345]走れ 未来へ\r\n[00:12.345]奔向未来')
+  const timedRows = proposal => proposal.sections.flatMap(section => section.lines.map(l => [l.timestamp, l.jp, l.cn]))
+  const expectedTimed = [[0, '新しい季節は青春だ', '新的季节是青春'], [12.345, '走れ 未来へ', '奔向未来']]
+  const timedLlm = { endpoint: local + '/structure', apiKey: randomUUID() }
+  const timedRules = await json('llm-structure', 200, { lyrics: timedInput, mode: 'rules' })
+  assert.deepEqual(timedRows(timedRules), expectedTimed)
+  const timedAi = await json('llm-structure', 200, { lyrics: timedInput, llm: timedLlm })
+  assert.equal(timedAi.engine, 'llm')
+  assert.deepEqual(timedRows(timedAi), expectedTimed)
+  // The mock returns only the first two lines. The original third line must survive.
+  const incomplete = await json('llm-structure', 200, { lyrics: timedInput + '\n[00:21.03]走れ 未来へ', llm: timedLlm })
+  assert.equal(incomplete.engine, 'rules')
+  assert.deepEqual(timedRows(incomplete), [...expectedTimed, [21.03, '走れ 未来へ', '']])
+  console.log('PASS LRC upload, bilingual pairing, AI timing and incomplete-result fallback')
   const structFail = await json('llm-structure', 502, {
     lyrics: 'テスト',
     llm: { endpoint: local + '/error', apiKey: randomUUID() },

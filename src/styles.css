@@ -1480,6 +1480,15 @@ dialog .check {
   line-height: 1.3;
   white-space: nowrap;
 }
+.structTag.structTime {
+  font: 600 11px/1.4 var(--font-mono);
+  color: var(--accent);
+  background: var(--tint);
+}
+.structOldTime {
+  display: block;
+  color: var(--muted);
+}
 .structTag.exact {
   background: #e6f7ef;
   color: #217557;
@@ -1511,7 +1520,7 @@ dialog .check {
   padding: 5px 8px;
   font-size: 13px;
 }
-.structLineInputs input[lang='ja'] {
+.structLineInputs input[lang] {
   font-family: var(--font-lyric);
   font-size: 14px;
 }
@@ -2268,7 +2277,7 @@ body.booth-dark .cue .mark {
     font-size: 16px;
   }
   .structLineInputs input,
-  .structLineInputs input[lang='ja'] {
+  .structLineInputs input[lang] {
     font-size: 16px;
   }
   .structSelect {
@@ -2326,7 +2335,7 @@ body.booth-dark .cue .mark {
   }
   .lineNo {
     font-size: 10px;
-    width: 44px;
+    width: 56px;
   }
   .timeBadge {
     font-size: 9.5px;

@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { readLrcMetadata } from '../../server/lrc.js'
 import {
   Plus,
   Trash2,
@@ -96,12 +97,10 @@ import {
 } from '../lib/backup'
 import {
   buildSectionsFromProposal,
-  parseStructureByRules,
   tokenizeProposalLines,
-  type ProposedSection,
   type StructureProposal,
 } from '../lib/structure'
-import { StructureModal, StructurePreviewList } from './StructureModal'
+import { cleanProposal, offlineProposal, StructureModal, StructurePreviewList } from './StructureModal'
 import AssignHistoryModal from './AssignHistoryModal'
 import { share } from '../lib/useLibrary'
 import { formatLrcTime } from '../lib/kana'
@@ -187,11 +186,14 @@ function Groups({ value, set }: { value: string; set: (v: string) => void }) {
 function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
   const { db, song, apiKey, commit } = useStudio()
   const [group, setGroup] = useState(id || song.groupId || db.groups[0]?.id)
-  const [title, name] = useState(''),
-    [source, lyrics] = useState(''),
+  const [manualTitle, name] = useState<string>()
+  const [fileTitle, setFileTitle] = useState('')
+  const [source, lyrics] = useState(''),
     [translation, cn] = useState('')
+  const metadata = useMemo(() => readLrcMetadata(source), [source])
+  const title = manualTitle ?? (metadata.title || fileTitle)
   const [langChoice, setLangChoice] = useState<'auto' | SongLanguage>('auto')
-  const detectedLanguage = detectSongLanguage(source)
+  const detectedLanguage = useMemo(() => detectSongLanguage(source), [source])
   const effectiveLanguage: SongLanguage = langChoice === 'auto' ? detectedLanguage : langChoice
   const [error, fail] = useState(''),
     [loading, load] = useState(false)
@@ -206,11 +208,9 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
   )
   const proposalReqRef = useRef(0)
   const textRef = useRef({ source, translation })
-  const titleRef = useRef(title)
   useLayoutEffect(() => {
     textRef.current = { source, translation }
-    titleRef.current = title
-  }, [source, translation, title])
+  }, [source, translation])
   useEffect(
     () => () => {
       proposalReqRef.current++
@@ -229,7 +229,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
       lyrics(text)
       setProposal(null)
       setShowRaw(true)
-      if (!titleRef.current) name(file.name.replace(/\.[^.]+$/, ''))
+      setFileTitle(file.name.replace(/\.[^.]+$/, ''))
     } catch (e) {
       if (reqId !== proposalReqRef.current) return
       fail((e as Error).message)
@@ -240,7 +240,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
 
   async function runStructure(mode: 'auto' | 'rules') {
     if (!source.trim()) {
-      fail('请先粘贴或上传日文歌词')
+      fail('请先粘贴或上传歌词')
       return
     }
     const reqId = ++proposalReqRef.current
@@ -270,7 +270,8 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
     } catch (e) {
       if (!isCurrent()) return
       if (mode === 'rules') {
-        const local = parseStructureByRules(snapSource, snapTranslation)
+        const local = offlineProposal(snapSource, snapTranslation, fail)
+        if (!local) return
         setProposal(local)
         setShowRaw(false)
       } else {
@@ -285,12 +286,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
     const g = db.groups.find((g) => g.id === group)!
     let sections: LyricSection[]
     if (proposal && proposal.sections.length > 0) {
-      const cleaned: ProposedSection[] = proposal.sections
-        .map((s) => ({
-          ...s,
-          lines: s.lines.map((l) => ({ jp: l.jp.trim(), cn: l.cn.trim() })).filter((l) => l.jp),
-        }))
-        .filter((s) => s.lines.length > 0)
+      const cleaned = cleanProposal(proposal.sections)
       if (!cleaned.length) throw new Error('整理方案中没有有效歌词行')
       const tokenMap = await tokenizeProposalLines(cleaned, null, db.customDict, (rows, dict) =>
         tokenizeLines(rows, dict, effectiveLanguage)
@@ -298,12 +294,16 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
       sections = buildSectionsFromProposal(cleaned, tokenMap)
     } else {
       sections = await importSections(source, translation, db.customDict, effectiveLanguage)
+      if (source.trim() && !sections.some(section => section.lines.length)) {
+        throw new Error('未识别到有效歌词，请检查原文。若要创建空白歌曲，请清空原文。')
+      }
     }
     const item: Song = {
       id: uid(),
       title: title.trim(),
       groupId: g.id,
-      subtitle: g.name,
+      subtitle: metadata.artist || g.name,
+      bpm: metadata.bpm,
       language: effectiveLanguage,
       sections,
       members: structuredClone(g.members),
@@ -345,7 +345,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
             hidden
             disabled={loading}
             type="file"
-            accept=".rtf,.docx,.txt"
+            accept=".lrc,.rtf,.docx,.txt"
             onChange={(e) => {
               const file = e.target.files?.[0]
               if (file) void upload(file)
@@ -353,7 +353,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
             }}
           />
         </label>
-        <small>RTF · DOCX · TXT</small>
+        <small>LRC · RTF · DOCX · TXT</small>
         <span className="push" />
         <button
           type="button"
@@ -402,11 +402,15 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
           )}
         </div>
       )}
+      {(metadata.artist || metadata.bpm) && (
+        <small>{[metadata.artist && `歌手：${metadata.artist}`, metadata.bpm && `BPM：${metadata.bpm}`].filter(Boolean).join(' · ')}</small>
+      )}
       {showRaw && (
         <div className="fields">
           <Field label="原文 · 留空可创建空白歌曲">
             <textarea
               lang={songHtmlLang(effectiveLanguage)}
+              disabled={loading}
               rows={proposal ? 7 : 11}
               placeholder={'【Aメロ】\n新しい季節は青春だ\n\n【サビ】\n走れ 未来へ'}
               value={source}
@@ -420,6 +424,7 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
           </Field>
           <Field label="中文对照 · 可选">
             <textarea
+              disabled={loading}
               rows={proposal ? 7 : 11}
               placeholder="按歌词顺序，每行一句"
               value={translation}
@@ -436,11 +441,12 @@ function ImportSong({ id, choose, close }: Close & Choose & { id?: string }) {
       {proposal ? (
         <StructurePreviewList
           proposal={proposal}
+          language={effectiveLanguage}
           onChange={(nextSections) => setProposal({ ...proposal, sections: nextSections })}
         />
       ) : (
         <small>
-          支持识别 サビ / Aメロ / Bメロ / 落ちサビ / 大サビ / [1A] / Verse 等日英段落标记，可先点击“智能整理”预览分段与对齐。
+          可粘贴或上传 LRC，直接导入和智能整理都会保留时间码。中文对照留空时，自动配对同一时间的外文和中文。支持 サビ、Aメロ、[1A]、Verse 等段落标记。
         </small>
       )}
       <Actions

@@ -1,5 +1,6 @@
 import type { SongLanguage, Token } from '../types'
 import { containsKanji } from './kana'
+import { parseLrc } from '../../server/lrc.js'
 
 export const SONG_LANGUAGE_LABELS: Record<SongLanguage, string> = {
   ja: '日文（自动假名）',
@@ -25,7 +26,15 @@ export function songHtmlLang(language?: SongLanguage): string {
  * do not misclassify Chinese lyrics as Japanese.
  */
 export function detectSongLanguage(rawText: string): SongLanguage {
-  const lines = String(rawText || '').split(/\r?\n/)
+  let lines: string[]
+  try {
+    const lrc = parseLrc(rawText)
+    lines = lrc.isLrc ? lrc.rows.map(row => row.jp) : rawText.split(/\r?\n/)
+  } catch (error) {
+    // Detection runs while typing. The import action reports any expansion limit error.
+    if (error instanceof RangeError) return 'ja'
+    throw error
+  }
   let kanaCount = 0
   let kanjiCount = 0
   let latinCount = 0

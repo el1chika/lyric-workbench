@@ -1,3 +1,5 @@
+import { parseLrc } from './lrc.js'
+
 const VALID_KINDS = new Set(['verse', 'prechorus', 'chorus', 'bridge', 'outro', 'other'])
 
 export const KIND_LABELS = {
@@ -322,8 +324,9 @@ export function parseStructureByRules(rawLyrics, rawTranslation = '') {
       .split('\n')
       .map((l) => l.trim())
 
-  const original = splitLines(rawLyrics)
-  const translated = rawTranslation ? splitLines(rawTranslation) : []
+  const lrc = parseLrc(rawLyrics, rawTranslation, parseSectionHeader)
+  const original = lrc.isLrc ? lrc.rows.map(row => row.jp) : splitLines(rawLyrics)
+  const translated = !lrc.isLrc && rawTranslation ? splitLines(rawTranslation) : []
 
   // Index alignment is safe only when both sides have the same structural roles.
   const role = (line) => !line ? 'blank' : parseSectionHeader(line) ? 'header' : 'lyric'
@@ -376,12 +379,13 @@ export function parseStructureByRules(rawLyrics, rawTranslation = '') {
     sections.push(current)
   }
 
-  for (const row of original) {
+  for (const [index, row] of original.entries()) {
     if (!row) {
       if (current?.lines.length) current = null
       continue
     }
-    const header = parseSectionHeader(row)
+    const prepared = lrc.rows[index]
+    const header = prepared?.timestamp === undefined ? parseSectionHeader(row) : null
     if (header) {
       recognizedHeaders++
       // If previous section has no lines yet, replace it rather than keeping an empty shell
@@ -392,7 +396,7 @@ export function parseStructureByRules(rawLyrics, rawTranslation = '') {
     if (!current) {
       startSection(null)
     }
-    current.lines.push({
+    current.lines.push(prepared ?? {
       jp: row,
       cn: (alignedCn[lineIdx] || '').trim(),
     })
@@ -421,7 +425,8 @@ export function parseStructureByRules(rawLyrics, rawTranslation = '') {
   const alignedCount = withColumns.reduce((n, s) => n + s.lines.filter((l) => l.cn).length, 0)
   const noteParts = [`离线规则已整理为 ${withColumns.length} 个段落、${totalLines} 行歌词`]
   if (recognizedHeaders > 0) noteParts.push(`识别 ${recognizedHeaders} 处段落标记`)
-  if (rawTranslation.trim()) {
+  if (lrc.pairedCount) noteParts.push(`已配对 ${lrc.pairedCount} 行同时间译文`)
+  if (!lrc.isLrc && rawTranslation.trim()) {
     const rawCnCount = cnNoHeaders.filter(Boolean).length
     if (adjustedAlignment) noteParts.push('中日文空行或段落标记位置不同，已调整对齐，建议核对')
     if (alignedCount !== totalLines || rawCnCount !== totalLines) {
@@ -438,12 +443,19 @@ export function parseStructureByRules(rawLyrics, rawTranslation = '') {
   }
 }
 
-export function buildStructurePrompt(lyrics, translation = '') {
+export function buildStructurePrompt(lyrics, translation = '', locked) {
+  if (locked) {
+    // The model only suggests boundaries. Times and paired/manual translations stay local.
+    lyrics = locked.sections.map(section => section.lines.map(line => line.jp).join('\n')).join('\n\n')
+    translation = ''
+  }
   const parts = [
     '你是专业日文歌词排版与中日对齐助手（面向偶像团体 / J-Pop 录棚歌割工作台）。',
     '任务：',
     '1. 识别或合理划分段落（如 イントロ/Intro、Aメロ/1A/2A、Bメロ/1B/2B、サビ/1C/2C、落ちサビ/Cメロ/Dメロ/間奏/Bridge->D、大サビ/ラスサビ/Final Chorus->3C、アウトロ/Outro）。',
-    '2. 整理分行，使每行符合自然演唱断句；严禁凭空编造、改写或遗漏原歌词文字。',
+    locked
+      ? '2. 原文已经打点。仅允许划分段落，必须逐行原样返回每个非空行，保持顺序和重复行，严禁拆分、合并、改写、删减或新增歌词。'
+      : '2. 整理分行，使每行符合自然演唱断句；严禁凭空编造、改写或遗漏原歌词文字。',
     '3. 如果提供了中文译文，请将中文逐行精准对齐到对应日文行（cn 字段）；未提供译文时 cn 留空字符串 ""，不要自行翻译。',
     '4. 合理分配 A3 打印栏位 column（1、2 或 3）：通常 1A/1B/1C 放第 1 栏，2A/2B/2C 放第 2 栏，D/3C/Outro 放第 3 栏。',
     '5. 严格只输出一个合法 JSON 对象，不要 markdown 代码块或额外解释，格式：',
@@ -462,7 +474,24 @@ export function buildStructurePrompt(lyrics, translation = '') {
 /**
  * Strictly validates and sanitizes LLM JSON output for /api/llm-structure.
  */
-export function sanitizeLlmStructure(rawContent) {
+export function sanitizeLlmStructure(rawContent, locked) {
+  if (!locked) return sanitizeSections(rawContent)
+  const fallback = () => ({ ...locked, notes: 'AI 未完整保留原歌词的逐行内容和顺序，已回退到离线规则。' + locked.notes })
+  let result
+  try {
+    result = sanitizeSections(rawContent, true)
+  } catch {
+    return fallback()
+  }
+  const original = locked.sections.flatMap(section => section.lines)
+  const suggested = result.sections.flatMap(section => section.lines)
+  if (original.length !== suggested.length || suggested.some((line, i) => line.jp !== original[i].jp)) return fallback()
+  let index = 0
+  for (const section of result.sections) section.lines = section.lines.map(() => original[index++])
+  return result
+}
+
+function sanitizeSections(rawContent, strict = false) {
   let parsed = rawContent
   if (typeof rawContent === 'string') {
     const cleaned = rawContent
@@ -538,6 +567,7 @@ export function sanitizeLlmStructure(rawContent) {
   if (parsed.sections.length > 50) warnings.push('仅保留前 50 个段落')
   if (truncatedLines) warnings.push('仅保留前 500 行歌词')
   if (truncatedText) warnings.push('超长歌词或译文行已截为 500 字符')
+  if (strict && warnings.length) throw new Error('Truncated timed proposal')
   return {
     sections: finalSections,
     notes: warnings.length ? `${notes}\n警告：${warnings.join('；')}。` : notes,

@@ -181,9 +181,10 @@ export function formatTime(sec?: number): string {
 }
 
 export function formatLrcTime(sec: number): string {
-  const ticks = Math.round(Math.max(0,sec) * 100);
-  const m = Math.floor(ticks / 6000);
-  const s = Math.floor(ticks / 100) % 60;
-  const cs = ticks % 100;
-  return `[${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}]`;
+  const ms = Math.round(Math.max(0, sec) * 1000);
+  const m = Math.floor(ms / 60000);
+  const s = Math.floor(ms / 1000) % 60;
+  // Keep the usual centisecond format unless that would change the cue.
+  const fraction = String(ms % 1000).padStart(3, '0').replace(/0$/, '');
+  return `[${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${fraction}]`;
 }

@@ -13,6 +13,7 @@ import {
   describeNetworkError,
 } from './llm.js'
 import { parseStructureByRules, buildStructurePrompt, sanitizeLlmStructure } from './structure.js'
+import { LrcAlignmentError } from './lrc.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -1711,15 +1712,22 @@ app.post('/api/llm-structure', llmAccess, async (req, res) => {
       return res.status(413).json({ error: '最多 500 行、50000 字符' })
     }
 
-    if (mode === 'rules') {
-      return res.json(parseStructureByRules(lyrics, translation))
+    let offline
+    try {
+      offline = parseStructureByRules(lyrics, translation)
+    } catch (error) {
+      if (error instanceof LrcAlignmentError) return res.status(400).json({ error: error.message })
+      if (error instanceof RangeError) return res.status(413).json({ error: error.message })
+      throw error
     }
+    if (mode === 'rules' || !offline.sections.length) return res.json(offline)
+    const locked = offline.sections.some(section => section.lines.some(line => line.timestamp !== undefined))
+      ? offline : undefined
 
     const cfg = requestLlmConfig(req, res, llm)
     apiKey = cfg.apiKey
     logCtx = { task: 'structure', model: cfg.model, target: safeTargetLabel(cfg.endpoint), resolvedIp: '' }
     if (!cfg.endpoint || !cfg.apiKey) {
-      const offline = parseStructureByRules(lyrics, translation)
       return res.json({
         ...offline,
         notes: '未配置 AI 端点或 API Key，已使用离线规则整理。' + offline.notes,
@@ -1744,7 +1752,7 @@ app.post('/api/llm-structure', llmAccess, async (req, res) => {
       return res.status(400).json({ error: '无效或不允许的模型端点' })
     }
 
-    const prompt = buildStructurePrompt(lyrics, translation)
+    const prompt = buildStructurePrompt(lyrics, translation, locked)
     const upstream = await requestReview(
       target,
       cfg.apiKey,
@@ -1773,7 +1781,7 @@ app.post('/api/llm-structure', llmAccess, async (req, res) => {
       return res.status(502).json({ ok: false, error: '模型服务请求失败', status: upstream.status })
     }
     const raw = chatContent(parseLlmEnvelope(upstream.raw, 'choices'))
-    const sanitized = sanitizeLlmStructure(raw)
+    const sanitized = sanitizeLlmStructure(raw, locked)
     log({
       ...logCtx,
       ok: true,

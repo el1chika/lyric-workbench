@@ -10,8 +10,10 @@ import {
   Settings2,
 } from 'lucide-react'
 import { Modal, Field, Actions, useStudio } from './ui'
-import type { SectionKind } from '../types'
+import type { SectionKind, SongLanguage } from '../types'
+import { songHtmlLang } from '../lib/language'
 import { kindLabels, linesOf, textOf } from '../lib/song'
+import { formatLrcTime } from '../lib/kana'
 import { requestLlmStructure, tokenizeLines } from '../lib/api'
 import {
   analyzeStructureDiff,
@@ -24,14 +26,34 @@ import {
   type StructureProposal,
 } from '../lib/structure'
 
+// Both import and re-structuring must keep the timing attached to the edited line.
+export function cleanProposal(sections: ProposedSection[]) {
+  return sections.map(s => ({
+    ...s,
+    lines: s.lines.map(l => ({ ...l, jp: l.jp.trim(), cn: l.cn.trim() })).filter(l => l.jp),
+  })).filter(s => s.lines.length > 0)
+}
+
+export function offlineProposal(lyrics: string, translation: string, report: (message: string) => void) {
+  try {
+    const local = parseStructureByRules(lyrics, translation)
+    if (local.sections.length) return local
+    report('未识别到有效歌词行，请检查输入内容。')
+  } catch (error) {
+    report((error as Error).message)
+  }
+}
+
 export function StructurePreviewList({
   proposal,
+  language,
   onChange,
   diff,
   originalSectionCount,
   originalLineCount,
 }: {
   proposal: StructureProposal
+  language?: SongLanguage
   onChange: (nextSections: ProposedSection[]) => void
   diff?: StructureDiffAnalysis
   originalSectionCount?: number
@@ -40,6 +62,7 @@ export function StructurePreviewList({
   const sections = proposal.sections
   const totalLines = sections.reduce((sum, s) => sum + s.lines.length, 0)
   const alignedLines = sections.reduce((sum, s) => sum + s.lines.filter((l) => l.cn.trim()).length, 0)
+  const timedLines = sections.reduce((sum, s) => sum + s.lines.filter(l => l.timestamp !== undefined).length, 0)
 
   function updateSection(idx: number, patch: Partial<ProposedSection>) {
     onChange(sections.map((s, i) => (i === idx ? { ...s, ...patch } : s)))
@@ -100,6 +123,7 @@ export function StructurePreviewList({
             ? `段落 ${originalSectionCount} → ${sections.length} 段 · 歌词 ${originalLineCount} → ${totalLines} 行`
             : `共 ${sections.length} 段 · ${totalLines} 行`}
           {alignedLines > 0 ? ` · 中文对齐 ${alignedLines} 行` : ''}
+          {timedLines > 0 ? ` · LRC 时间码 ${timedLines} 行` : ''}
         </small>
       </div>
       {proposal.notes && <p className="structNotes">{proposal.notes}</p>}
@@ -220,6 +244,7 @@ export function StructurePreviewList({
               {sec.lines.map((line, li) => {
                 const match = diff?.lineMatches.get(`${si}:${li}`)
                 const origCode = match?.sourceLines[0]?.code
+                const oldTime = match?.status === 'exact' ? match.sourceLines[0]?.timestamp : undefined
                 return (
                   <div className="structLineRow" key={li}>
                     <div className="structLineMeta">
@@ -236,7 +261,14 @@ export function StructurePreviewList({
                         </span>
                       )}
                       {match?.cnChanged && <span className="structTag cnDiff">译文更新</span>}
-                      {match?.hasTimestamp && <span className="structTag keep">时间码</span>}
+                      {line.timestamp !== undefined ? (
+                        <span className="structTag structTime">
+                          {oldTime !== undefined && oldTime !== line.timestamp && (
+                            <span className="structOldTime">{formatLrcTime(oldTime).slice(1, -1)} → </span>
+                          )}
+                          {formatLrcTime(line.timestamp).slice(1, -1)}
+                        </span>
+                      ) : match?.hasTimestamp && <span className="structTag keep">时间码</span>}
                       {match?.hasAssign && <span className="structTag keep">歌割</span>}
                       {match && match.commentCount > 0 && (
                         <span className="structTag keep">批注 {match.commentCount}</span>
@@ -244,8 +276,8 @@ export function StructurePreviewList({
                     </div>
                     <div className="structLineInputs">
                       <input
-                        lang="ja"
-                        aria-label="日文歌词"
+                        lang={songHtmlLang(language)}
+                        aria-label="歌词原文"
                         value={line.jp}
                         onChange={(e) => updateLine(si, li, { jp: e.target.value })}
                       />
@@ -323,7 +355,7 @@ export function StructureModal({ close }: { close: () => void }) {
 
   async function generate(mode: 'auto' | 'rules') {
     if (!lyrics.trim()) {
-      setError('请先输入日文歌词内容')
+      setError('请先输入歌词内容')
       return
     }
     const seq = ++reqSeqRef.current
@@ -360,11 +392,8 @@ export function StructureModal({ close }: { close: () => void }) {
     } catch (e) {
       if (isStale()) return
       if (mode === 'rules') {
-        const local = parseStructureByRules(snapshot.raw, snapshot.cn)
-        if (!local.sections.length) {
-          setError('未识别到有效歌词行，请检查输入内容。')
-          return
-        }
+        const local = offlineProposal(snapshot.raw, snapshot.cn, setError)
+        if (!local) return
         setProposal(local)
         setShowRaw(false)
       } else {
@@ -380,12 +409,7 @@ export function StructureModal({ close }: { close: () => void }) {
   async function apply() {
     if (!proposal || !proposal.sections.length || applying) return
     const targetSongId = song.id
-    const cleaned: ProposedSection[] = proposal.sections
-      .map((s) => ({
-        ...s,
-        lines: s.lines.map((l) => ({ jp: l.jp.trim(), cn: l.cn.trim() })).filter((l) => l.jp),
-      }))
-      .filter((s) => s.lines.length > 0)
+    const cleaned = cleanProposal(proposal.sections)
     if (!cleaned.length) throw new Error('整理方案中至少需要保留一行歌词')
 
     setApplying(true)
@@ -466,9 +490,9 @@ export function StructureModal({ close }: { close: () => void }) {
             </button>
           </div>
           <div className="fields">
-            <Field label="日文歌词原文（支持 サビ / Aメロ / 【Bメロ】 / 落ちサビ / 大サビ 等标记）">
+            <Field label="歌词原文（支持 LRC 时间码、サビ / Aメロ / 【Bメロ】 等标记）">
               <textarea
-                lang="ja"
+                lang={songHtmlLang(song.language)}
                 rows={9}
                 value={lyrics}
                 disabled={applying}
@@ -538,6 +562,7 @@ export function StructureModal({ close }: { close: () => void }) {
       {proposal && (
         <StructurePreviewList
           proposal={proposal}
+          language={song.language}
           onChange={(nextSections) => setProposal({ ...proposal, sections: nextSections })}
           diff={diff}
           originalSectionCount={song.sections.length}

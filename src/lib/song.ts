@@ -125,6 +125,7 @@ export async function importSections(
         id: uid(),
         code: '',
         tokens: [],
+        timestamp: pl.timestamp,
         isEnglish: /^[\x20-\x7e]+$/.test(pl.jp),
         translation: pl.cn || undefined,
       }
