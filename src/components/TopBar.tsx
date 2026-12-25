@@ -80,6 +80,7 @@ export default function TopBar({
     openUsers,
     openPassword,
     logout,
+    loggingOut,
     notify,
   } = useStudio()
   const [sharing, setSharing] = useState<string>()
@@ -351,6 +352,7 @@ export default function TopBar({
                   type="button"
                   role="menuitem"
                   className="danger"
+                  disabled={loggingOut}
                   onClick={() => {
                     setUserMenuOpen(false)
                     void logout()

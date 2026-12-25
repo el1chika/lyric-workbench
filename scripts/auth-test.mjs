@@ -107,6 +107,10 @@ test('users mode sessions, RBAC, private comments, atomic edits and scoped LLM',
   const create = async (username, role, groupIds, memberId, actor = root, code = 201) => (await api('POST', '/users', actor, { username, role, groupIds, password, ...(memberId ? { memberBindings: [{ groupId: groupIds[0], memberId }] } : {}) }, code)).data.user
   const manager = await create('manager', 'group_admin', [group])
   const supervisor = (await login('manager')).cookie
+  // A different tab may have replaced the shared session cookie between edits.
+  await api('POST', '/auth/logout', supervisor, undefined, 401, { 'x-workbench-user': rootId })
+  await api('GET', '/db', supervisor, undefined, 200, { 'x-workbench-user': manager.id })
+  await api('GET', '/db', root, undefined, 401, { 'x-workbench-user': manager.id })
   const reviewer = await create('reviewer', 'reviewer', [group], undefined, supervisor)
   const review = (await login('reviewer')).cookie
   const allReviewer = await create('review_all', 'reviewer', [])

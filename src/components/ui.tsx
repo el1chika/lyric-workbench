@@ -44,6 +44,7 @@ export interface Workspace {
   notify: (message: string) => void
   compose: (draft: CommentDraft) => void
   change: (fn: (song: Song, db: WorkbenchDB) => void, group?: string) => void
+  paintSong: (fn: (song: Song) => void, group: string) => void
   commit: (fn: (db: WorkbenchDB) => void) => void
   openSettings: () => void
   openGroup: (id: string) => void
@@ -78,6 +79,8 @@ export interface Workspace {
   canReorderSongs: (groupId: string) => boolean
   canManageSettings: boolean
   logout: () => Promise<void>
+  loggingOut: boolean
+  signingOut: boolean
   // Multi-version vocal assignment view
   viewAssignVersionId?: string
   setViewAssignVersionId: (id?: string) => void
@@ -174,6 +177,8 @@ export function Modal({
   compact?: boolean
   busy?: boolean
 }) {
+  // A dialog opened with showModal() does not inherit inert from its ancestors.
+  const { signingOut } = useStudio()
   const ref = useRef<HTMLDialogElement>(null)
   const busyCountRef = useRef(0)
   const [busyCount, setBusyCount] = useState(0)
@@ -198,9 +203,10 @@ export function Modal({
         ref={ref}
         className={wide ? 'wide' : compact ? 'compact' : ''}
         aria-label={title}
+        inert={signingOut}
         onCancel={(e) => {
           e.preventDefault()
-          if (!checkBusy()) close()
+          if (!signingOut && !checkBusy()) close()
         }}
       >
         <div>

@@ -13,7 +13,9 @@ import {
   AdminRequired,
   AssignConflictError,
   ConflictError,
+  MissingBaseline,
   ShareExpired,
+  bindSession,
   cacheDB,
   clearCachedDB,
   createCommentApi,
@@ -40,6 +42,8 @@ import {
   type Incoming,
 } from './api'
 import { now, uid } from './song'
+import { sameDictBase, sameSongBase } from './saveBaseline'
+import { cachePaint } from './paintCache'
 import { prepareSongImport } from './backup'
 import { resolveSongView } from './assignVersions'
 import {
@@ -123,11 +127,22 @@ export function useLibrary() {
   const [login, requireLogin] = useState(false)
   const [conflict, setConflict] = useState<WorkbenchDB>()
   const blocked = useRef(false)
+  const baseline = useRef(blank)
+  const [conflictDetail, setConflictDetail] = useState('')
+  const [loggingOut, setLoggingOut] = useState(false)
+  const [signingOut, setSigningOut] = useState(false)
+  const logoutLock = useRef(false)
+  const frozen = useRef(false)
+  const suspended = useRef<{ user: AuthUser; db: WorkbenchDB; conflict: boolean } | null>(null)
+  const session = authEpoch.current
+  const stale = () => session !== authEpoch.current || frozen.current
+  const deleting = useRef(new Set<string>())
   const [, historyChanged] = useState(0)
   const [viewAssignVersionId, setViewAssignVersionId] = useState<string | undefined>(undefined)
 
   function updateAuth(mode: 'local' | 'users', user: AuthUser | null) {
     if (authModeRef.current !== mode || userRef.current?.id !== user?.id) authEpoch.current++
+    bindSession(mode === 'local' ? 'local_admin' : user?.id ?? '')
     authModeRef.current = mode
     userRef.current = user
     setAuthMode(mode)
@@ -139,7 +154,8 @@ export function useLibrary() {
     renderStatus(value)
   }
 
-  function pause(local: WorkbenchDB) {
+  function pause(local: WorkbenchDB, detail = '') {
+    setConflictDetail(detail)
     blocked.current = true
     pending.current = false
     uncertain.current = null
@@ -150,7 +166,8 @@ export function useLibrary() {
 
   const [recovering, setRecovering] = useState(false)
   async function keepServer(copyId?: string) {
-    if (!conflict || recovering) return
+    if (!conflict || recovering || stale()) return
+    if (authModeRef.current === 'users' && !window.confirm('确认放弃全部未保存的本地修改并打开服务器版本？如需保留，请先下载草稿。')) return
     setRecovering(true)
     try {
       await recover(conflict, copyId)
@@ -162,7 +179,13 @@ export function useLibrary() {
     let fresh: WorkbenchDB
     try {
       fresh = await serverLibrary()
-    } catch {
+      if (stale()) return
+      if (authModeRef.current === 'users') {
+        adoptFresh(fresh)
+        return
+      }
+    } catch (err) {
+      if (err instanceof AdminRequired && !stale() && authModeRef.current === 'users') return expireSession()
       window.alert('无法读取服务器版本，请检查连接和登录状态。')
       return
     }
@@ -241,17 +264,26 @@ export function useLibrary() {
     render(data)
   }
 
+  function cacheLocalUpdate() {
+    if (authModeRef.current !== 'local') return
+    const hasDraft = pending.current || saving.current || blocked.current
+    if (!cacheDB(state.current, hasDraft ? [...known.current] : undefined)) {
+      setStatus(hasDraft ? '本地草稿缓存失败 · 正在保存' : '已保存 · 离线缓存不可用')
+    }
+  }
+
   function applySongFromServer(song: Song, rev?: number) {
+    if (stale()) return
     const dbBefore = state.current
     const index = dbBefore.songs.findIndex(s => s.id === song.id)
     if (index < 0) return
     const songs = [...dbBefore.songs]
     songs[index] = song
-    const next = { ...dbBefore, songs, ...(typeof rev === 'number' ? { rev } : {}) }
+    const next = { ...dbBefore, songs, rev: continuousRev(rev) }
     song.comments.forEach(comment => known.current.add(comment.id))
     if (activeSong(dbBefore)?.id === song.id) clearHistory()
     show(next)
-    if (authModeRef.current === 'local') cacheDB(next, pending.current ? [...known.current] : undefined)
+    cacheLocalUpdate()
   }
 
   const targetMeta = useMemo(
@@ -327,7 +359,7 @@ export function useLibrary() {
   } : null
 
   function editableDraftSession() {
-    if (!target || !userRef.current?.canAssignLyrics || userRef.current.id !== target.userId ||
+    if (stale() || !target || !userRef.current?.canAssignLyrics || userRef.current.id !== target.userId ||
         activeSong(state.current)?.id !== target.songId || draftRef.current.key !== target.key ||
         draftInFlight.current.has(target.key)) return
     return draftRef.current
@@ -427,10 +459,16 @@ export function useLibrary() {
         baseAssignmentsHash: hash || undefined,
         force,
       })
-      if (authEpoch.current === epoch) applySongFromServer(result.song, result.rev)
+      if (authEpoch.current !== epoch) return { ok: false }
+      applySongFromServer(result.song, result.rev)
       clearTargetDraft(target)
       return { ok: true, changedCount: result.changedCount }
     } catch (err) {
+      if (authEpoch.current !== epoch) return { ok: false }
+      if (err instanceof AdminRequired) {
+        expireSession()
+        return { ok: false }
+      }
       if (err instanceof AssignConflictError) {
         return { conflict: true, message: err.message, serverSong: err.song, serverRev: err.rev }
       }
@@ -466,57 +504,86 @@ export function useLibrary() {
     })
   }
 
+  // A partial response cannot vouch for intervening writes to other resources.
+  function continuousRev(rev?: number) {
+    const before = state.current.rev
+    return before !== undefined && rev === before + 1 ? rev : before
+  }
+
   function applyServerRev(rev?: number) {
-    if (typeof rev === 'number' && rev >= 0) {
-      show({ ...state.current, rev })
+    if (!stale()) show({ ...state.current, rev: continuousRev(rev) })
+  }
+
+  async function conditionalWrite<T>(id: string | null, send: (rev: number) => Promise<T>, remove = false) {
+    const before = baseline.current
+    const rev = state.current.rev
+    if (rev === undefined) throw new MissingBaseline('缺少版本号，请先下载草稿再刷新页面')
+    try {
+      return await send(rev)
+    } catch (err) {
+      if (stale() || !(err instanceof ConflictError) || err instanceof MissingBaseline) throw err
+      const fresh = await serverLibrary()
+      if (stale() || fresh.rev === undefined) throw err
+      if (id === null) {
+        if (!sameDictBase(before.customDict, fresh.customDict)) throw err
+      } else {
+        const old = before.songs.find(s => s.id === id)
+        const remote = fresh.songs.find(s => s.id === id)
+        if (!sameSongBase(old, remote) || (remove && (!old || !remote ||
+            old.comments.length !== remote.comments.length || JSON.stringify(old.audioTracks) !== JSON.stringify(remote.audioTracks)))) throw err
+      }
+      // One retry only, against the exact revision just checked. Do not promote the
+      // unrelated parts of the working copy to this newer library revision.
+      return send(fresh.rev)
     }
   }
 
+  function saveFailure(err: unknown) {
+    if (stale()) return false
+    if (err instanceof AdminRequired && authModeRef.current === 'users') {
+      expireSession()
+    } else if (err instanceof ConflictError) {
+      const titles = state.current.songs.filter(s => dirtySongIds.current.has(s.id)).map(s => s.title)
+      if (dirtyDict.current) titles.push('常用词库')
+      pause(state.current, err instanceof MissingBaseline ? err.message :
+        titles.length ? '尚未保存：' + titles.join('、') : '服务器上的歌曲已更新，请核对后再操作。')
+    } else {
+      pending.current = true
+      setStatus(dirtyDict.current && !dirtySongIds.current.size ? '词库保存失败 · 重试' : '保存失败 · 重试')
+    }
+    return false
+  }
+
   async function flushScoped(): Promise<boolean> {
-    if (authModeRef.current !== 'users' || userRef.current?.role !== 'group_admin') return true
-    while (dirtySongIds.current.size > 0 || dirtyDict.current) {
-      const songIdsToSave = [...dirtySongIds.current]
-      const saveDict = dirtyDict.current
-      dirtySongIds.current.clear()
-      dirtyDict.current = false
-      try {
-        for (const sid of songIdsToSave) {
-          const target = state.current.songs.find((s) => s.id === sid)
-          if (!target) continue
-          const res = await saveSongScoped(target, [...known.current])
-          const next = structuredClone(state.current)
-          if (typeof res.rev === 'number') next.rev = res.rev
-          if (res.song) {
-            const idx = next.songs.findIndex((s) => s.id === sid)
-            if (idx >= 0) {
-              // Keep newer local edits if user kept typing while request was in flight.
-              if (dirtySongIds.current.has(sid)) {
-                next.songs[idx] = {
-                  ...next.songs[idx],
-                  shareToken: res.song.shareToken,
-                  audioTracks: res.song.audioTracks,
-                }
-              } else {
-                next.songs[idx] = res.song
-              }
-            }
-          }
-          show(next)
-          if (res.added?.length) merge(res.added)
+    while (dirtySongIds.current.size || dirtyDict.current) {
+      const sid = dirtySongIds.current.values().next().value
+      if (sid !== undefined) {
+        const target = state.current.songs.find(s => s.id === sid)
+        if (!target) { dirtySongIds.current.delete(sid); continue }
+        const knownAtSend = [...known.current]
+        const res = await conditionalWrite(sid, rev => saveSongScoped(target, knownAtSend, rev))
+        if (stale() || blocked.current) return false
+        const confirmed = res.song || target
+        const base = baseline.current
+        baseline.current = { ...base, songs: [...base.songs.filter(s => s.id !== sid), confirmed] }
+        const songs = state.current.songs.slice()
+        const idx = songs.findIndex(s => s.id === sid)
+        const current = songs[idx]
+        if (!current || current === target || JSON.stringify(current) === JSON.stringify(target)) {
+          dirtySongIds.current.delete(sid)
+          if (current) songs[idx] = confirmed
+        } else {
+          songs[idx] = { ...current, shareToken: confirmed.shareToken, audioTracks: confirmed.audioTracks }
         }
-        if (saveDict) {
-          const res = await saveCustomDictApi(state.current.customDict)
-          applyServerRev(res.rev)
-        }
-      } catch (e) {
-        for (const sid of songIdsToSave) dirtySongIds.current.add(sid)
-        if (saveDict) dirtyDict.current = true
-        if (e instanceof ConflictError) {
-          setStatus('版本冲突 · 重试')
-          return false
-        }
-        setStatus('保存失败 · 重试')
-        return false
+        show({ ...state.current, songs, rev: continuousRev(res.rev) })
+        if (res.added?.length) merge(res.added)
+      } else {
+        const dict = state.current.customDict
+        const res = await conditionalWrite(null, rev => saveCustomDictApi(dict, rev))
+        if (stale() || blocked.current) return false
+        baseline.current = { ...baseline.current, customDict: res.customDict || dict }
+        dirtyDict.current = !sameDictBase(state.current.customDict, dict)
+        applyServerRev(res.rev)
       }
     }
     pending.current = false
@@ -526,118 +593,113 @@ export function useLibrary() {
 
   async function flush(): Promise<boolean> {
     if (share !== null) return true
-    if (blocked.current) return false
-    if (authModeRef.current === 'users') {
-      const r = userRef.current?.role
-      if (r === 'member' || r === 'reviewer') return true
-      if (r === 'group_admin') {
-        clearTimeout(timer.current)
-        if (saving.current) return saving.current
-        saving.current = flushScoped()
-        try {
-          return await saving.current
-        } finally {
-          saving.current = null
-        }
-      }
-    }
+    if (stale() || blocked.current || suspended.current || deleting.current.size) return false
+    const role = userRef.current?.role
+    if (authModeRef.current === 'users' && !role) return false
+    if (role === 'member' || role === 'reviewer') return true
     clearTimeout(timer.current)
     if (saving.current) return saving.current
-    saving.current = (async () => {
-      if (!pending.current && statusRef.current.includes('重试')) {
-        try {
-          const fresh = authModeRef.current === 'users'
-            ? { db: await serverLibrary(), backendOnline: true, pending: undefined, conflict: undefined }
-            : await fetchDB()
-          if (!fresh.backendOnline) return false
-          if (!pending.current) {
-            show(fresh.db)
-            if (fresh.conflict) {
-              pause(fresh.conflict)
-              return false
-            }
-            known.current = new Set(fresh.pending || knownIds(fresh.db))
-            pending.current = !!fresh.pending
-            clearHistory()
-          }
-        } catch {
-          return false
-        }
-      }
-      while (pending.current) {
-        pending.current = false
-        // Retry the same uncertain PUT before attempting newer edits at its old revision.
-        const snapshot = uncertain.current ?? state.current
-        let result = await persistDB(snapshot, [...known.current])
-        let reconciled: WorkbenchDB | undefined
-        if (result === 'conflict' && uncertain.current) {
-          try {
-            const fresh = await serverLibrary()
-            if (fresh.rev !== undefined && comparable(fresh) === comparable(snapshot) &&
-                (!snapshot.settings.llm.clearApiKey || !fresh.settings.llm.hasStoredKey)) {
-              const { hasApiKey = false, hasStoredKey = false, storedEndpointMatches = false } = fresh.settings.llm
-              result = { rev: fresh.rev, added: [], hasApiKey, hasStoredKey, storedEndpointMatches }
-              reconciled = fresh
-            }
-          } catch {}
-        }
-        if (result === 'conflict') {
-          pause(state.current)
-          return false
-        }
-        if (!result || result === 'error') {
-          if (!result) uncertain.current = snapshot
-          pending.current = true
-          const cached = authModeRef.current === 'local' ? cacheDB(state.current, [...known.current]) : true
-          setStatus(!cached ? '保存失败 · 重试' : result === 'error' ? '服务器错误 · 重试' : '仅本地 · 重试')
-          return false
-        }
-        uncertain.current = null
-        const editedSinceSnapshot = state.current !== snapshot
-        if (editedSinceSnapshot) pending.current = true
-        const next = { ...(reconciled && !editedSinceSnapshot ? reconciled : state.current), rev: result.rev }
-        if (reconciled && editedSinceSnapshot) {
-          const tokens = new Map(reconciled.songs.map(s => [s.id, s.shareToken]))
-          const tracks = new Map(reconciled.songs.map(s => [s.id, s.audioTracks]))
-          next.songs = next.songs.map(s => {
-            const updated = { ...s }
-            if (tokens.has(s.id)) updated.shareToken = tokens.get(s.id)
-            if (tracks.has(s.id)) updated.audioTracks = tracks.get(s.id)
-            return updated
-          })
-        }
-        const llm = next.settings.llm
-        if (snapshot.settings.llm.endpoint === llm.endpoint &&
-            snapshot.settings.llm.clearApiKey === llm.clearApiKey) {
-          next.settings = {
-            ...next.settings,
-            llm: {
-              ...llm,
-              hasApiKey: result.hasApiKey,
-              hasStoredKey: result.hasStoredKey,
-              storedEndpointMatches: result.storedEndpointMatches ?? llm.storedEndpointMatches,
-              clearApiKey: undefined,
-            },
-          }
-        }
-        show(next)
-        merge(result.added)
-        if (pending.current && authModeRef.current === 'local') cacheDB(state.current, [...known.current])
-      }
-      if (authModeRef.current === 'local') cacheDB(state.current)
-      setStatus('已保存')
-      return true
-    })()
+    const run = (role === 'group_admin' ? flushScoped() : flushWhole()).catch(saveFailure)
+    saving.current = run
     try {
-      return await saving.current
+      return await run
     } finally {
-      saving.current = null
+      if (saving.current === run) saving.current = null
     }
   }
 
+  async function flushWhole(): Promise<boolean> {
+    if (!pending.current && statusRef.current.includes('重试')) {
+      try {
+        const fresh = authModeRef.current === 'users'
+          ? { db: await serverLibrary(), backendOnline: true, pending: undefined, conflict: undefined }
+          : await fetchDB()
+        if (stale() || !fresh.backendOnline) return false
+        if (!pending.current) {
+          show(fresh.db)
+          if (fresh.conflict) {
+            pause(fresh.conflict)
+            return false
+          }
+          known.current = new Set(fresh.pending || knownIds(fresh.db))
+          pending.current = !!fresh.pending
+          clearHistory()
+        }
+      } catch (err) {
+        if (err instanceof AdminRequired) throw err
+        return false
+      }
+    }
+    while (pending.current) {
+      pending.current = false
+      // Retry the same uncertain PUT before attempting newer edits at its old revision.
+      const snapshot = uncertain.current ?? state.current
+      let result = await persistDB(snapshot, [...known.current])
+      if (stale()) return false
+      let reconciled: WorkbenchDB | undefined
+      if (result === 'conflict' && uncertain.current) {
+        try {
+          const fresh = await serverLibrary()
+          if (stale()) return false
+          if (fresh.rev !== undefined && comparable(fresh) === comparable(snapshot) &&
+              (!snapshot.settings.llm.clearApiKey || !fresh.settings.llm.hasStoredKey)) {
+            const { hasApiKey = false, hasStoredKey = false, storedEndpointMatches = false } = fresh.settings.llm
+            result = { rev: fresh.rev, added: [], hasApiKey, hasStoredKey, storedEndpointMatches }
+            reconciled = fresh
+          }
+        } catch (err) { if (err instanceof AdminRequired) throw err }
+      }
+      if (result === 'conflict') {
+        pause(state.current)
+        return false
+      }
+      if (!result || result === 'error') {
+        if (!result) uncertain.current = snapshot
+        pending.current = true
+        const cached = authModeRef.current === 'local' ? cacheDB(state.current, [...known.current]) : true
+        setStatus(!cached ? '保存失败 · 重试' : result === 'error' ? '服务器错误 · 重试' : '仅本地 · 重试')
+        return false
+      }
+      uncertain.current = null
+      const editedSinceSnapshot = state.current !== snapshot
+      if (editedSinceSnapshot) pending.current = true
+      const next = { ...(reconciled && !editedSinceSnapshot ? reconciled : state.current), rev: result.rev }
+      if (reconciled && editedSinceSnapshot) {
+        const tokens = new Map(reconciled.songs.map(s => [s.id, s.shareToken]))
+        const tracks = new Map(reconciled.songs.map(s => [s.id, s.audioTracks]))
+        next.songs = next.songs.map(s => {
+          const updated = { ...s }
+          if (tokens.has(s.id)) updated.shareToken = tokens.get(s.id)
+          if (tracks.has(s.id)) updated.audioTracks = tracks.get(s.id)
+          return updated
+        })
+      }
+      const llm = next.settings.llm
+      if (snapshot.settings.llm.endpoint === llm.endpoint &&
+          snapshot.settings.llm.clearApiKey === llm.clearApiKey) {
+        next.settings = {
+          ...next.settings,
+          llm: {
+            ...llm,
+            hasApiKey: result.hasApiKey,
+            hasStoredKey: result.hasStoredKey,
+            storedEndpointMatches: result.storedEndpointMatches ?? llm.storedEndpointMatches,
+            clearApiKey: undefined,
+          },
+        }
+      }
+      show(next)
+      merge(result.added)
+      if (pending.current && authModeRef.current === 'local') cacheDB(state.current, [...known.current])
+    }
+    const cached = authModeRef.current !== 'local' || cacheDB(state.current)
+    setStatus(cached ? '已保存' : '已保存 · 离线缓存不可用')
+    return true
+  }
+
   function commit(fn: (draft: WorkbenchDB) => void) {
-    if (blocked.current) return
-    if (authModeRef.current === 'users' && (userRef.current?.role === 'member' || userRef.current?.role === 'reviewer')) {
+    if (blocked.current || stale() || deleting.current.size) return
+    if (authModeRef.current === 'users' && (!userRef.current || userRef.current.role === 'member' || userRef.current.role === 'reviewer')) {
       return
     }
     const prev = state.current
@@ -676,7 +738,7 @@ export function useLibrary() {
 
     pending.current = true
     setStatus('保存中…')
-    if (authModeRef.current === 'local') cacheDB(data, [...known.current])
+    cacheLocalUpdate()
     clearTimeout(timer.current)
     timer.current = window.setTimeout(flush, 400)
   }
@@ -747,21 +809,17 @@ export function useLibrary() {
           setReady(false)
           return
         }
+        const epoch = authEpoch.current
         const fresh = await serverLibrary()
-        known.current = new Set(knownIds(fresh))
-        dirtySongIds.current.clear()
-        dirtyDict.current = false
-        pending.current = false
-        blocked.current = false
-        show(fresh)
-        setStatus('已保存')
+        if (authEpoch.current !== epoch) return
+        adoptFresh(fresh)
         requireLogin(false)
         setReady(true)
         return
       }
 
       updateAuth('local', null)
-      const { db: loaded, backendOnline, pending: retry, conflict: stale } = await fetchDB()
+      const { db: loaded, backendOnline, pending: retry, conflict: stale } = await fetchDB(meOffline)
       known.current = new Set(retry || knownIds(loaded))
       show(loaded)
       if (!backendOnline || meOffline) setStatus('仅本地 · 重试')
@@ -782,57 +840,154 @@ export function useLibrary() {
     }
   }
 
-  async function loginWithPassword(username: string, password: string) {
-    setError('')
-    const { user } = await loginUser(username.trim(), password)
-    volatileDrafts.current.clear()
-    updateAuth('users', user)
-    clearCachedDB()
-    selected.current = ''
-    setId('')
-    setViewAssignVersionId(undefined)
-    clearHistory()
-    await load()
-  }
-
-  async function logout() {
+  function adoptFresh(fresh: WorkbenchDB) {
     clearTimeout(timer.current)
-    pending.current = false
+    baseline.current = fresh
+    known.current = new Set(knownIds(fresh))
     dirtySongIds.current.clear()
     dirtyDict.current = false
+    uncertain.current = null
+    pending.current = false
     blocked.current = false
+    clearHistory()
     setConflict(undefined)
-    await logoutUser()
-    volatileDrafts.current.clear()
+    setConflictDetail('')
+    show(fresh)
+    setStatus('已保存')
+  }
+
+  function hideWorkspace() {
+    clearTimeout(timer.current)
     clearCachedDB()
     updateAuth('users', null)
     selected.current = ''
     setId('')
     setViewAssignVersionId(undefined)
+    setConflict(undefined)
+    setConflictDetail('')
     clearHistory()
     show(blank)
     setReady(false)
     requireLogin(true)
+  }
+
+  function expireSession() {
+    const user = userRef.current
+    if (!user || authModeRef.current !== 'users') return
+    if (pending.current || saving.current || blocked.current || volatileDrafts.current.size) {
+      suspended.current = { user, db: state.current, conflict: blocked.current }
+    }
+    hideWorkspace()
+    setError(suspended.current ? '登录已过期，草稿仅保留在本页。请用原账号登录，不要刷新。' : '登录已过期，请重新登录')
+  }
+
+  async function loginWithPassword(username: string, password: string) {
+    const saved = suspended.current
+    const switching = saved && username.trim().toLowerCase() !== saved.user.username.toLowerCase()
+    if (switching && !window.confirm('换用其他账号将放弃此页未保存的修改，确认切换？')) return
+    const { user } = await loginUser(username.trim(), password)
+    bindSession(user.id)
+    const fresh = await serverLibrary()
+    const allowed = saved && saved.user.id === user.id && saved.user.role === user.role &&
+      (user.role === 'super_admin' || saved.user.groupIds.every(g => user.groupIds.includes(g))) &&
+      (user.role !== 'member' || user.canAssignLyrics)
+    if (saved && !allowed && !switching) window.alert('账号或权限已改变，无法恢复原草稿。')
+    clearCachedDB()
+    updateAuth('users', user)
+    suspended.current = null
     setError('')
+    if (!allowed || user.role === 'member') {
+      if (!allowed) volatileDrafts.current.clear()
+      adoptFresh(fresh)
+    } else {
+      // The old queue and baseline never leave this tab. Recheck against a fresh
+      // authenticated snapshot before making even the first retry.
+      let local = saved.db
+      if (user.role === 'group_admin') {
+        // Scope can shrink without a role change (e.g. a song moved to another group).
+        // Only retain edits for currently visible songs and genuinely new local songs.
+        const visible = new Set(fresh.songs.map(s => s.id))
+        const previous = new Set(baseline.current.songs.map(s => s.id))
+        const groups = new Set(fresh.groups.map(g => g.id))
+        const edits = new Map(local.songs.filter(s => dirtySongIds.current.has(s.id) && groups.has(s.groupId) &&
+          (visible.has(s.id) || !previous.has(s.id))).map(s => [s.id, s]))
+        if (edits.size < dirtySongIds.current.size) window.alert('部分歌曲已删除或不再可见，无法恢复对应草稿。')
+        dirtySongIds.current = new Set(edits.keys())
+        local = { ...fresh, rev: local.rev, customDict: dirtyDict.current ? local.customDict : fresh.customDict,
+          songs: [...fresh.songs.map(s => edits.get(s.id) ?? s), ...[...edits.values()].filter(s => !visible.has(s.id))] }
+        if (!edits.size && !dirtyDict.current) {
+          adoptFresh(fresh)
+          requireLogin(false)
+          setReady(true)
+          return
+        }
+      }
+      show(local)
+      const changed = user.role === 'super_admin' ? local.rev !== fresh.rev :
+        [...dirtySongIds.current].some(id => !sameSongBase(baseline.current.songs.find(s => s.id === id), fresh.songs.find(s => s.id === id))) ||
+        (dirtyDict.current && !sameDictBase(baseline.current.customDict, fresh.customDict))
+      if (changed || saved.conflict) pause(local, '重新登录后需要核对服务器版本。')
+      else {
+        pending.current = true
+        setStatus('草稿已恢复 · 重试')
+      }
+    }
+    requireLogin(false)
+    setReady(true)
+  }
+
+  async function logout() {
+    if (logoutLock.current || stale() || !userRef.current) return
+    if (draftInFlight.current.size || volatileDrafts.current.size || deleting.current.size) {
+      window.alert('仍有提交中的操作或未保存的草稿，请处理后再退出。')
+      return
+    }
+    logoutLock.current = true
+    setLoggingOut(true)
+    try {
+      do {
+        if (!(await flush())) {
+          if (!stale() && !blocked.current) window.alert('保存失败，尚未退出。请检查连接后重试。')
+          return
+        }
+        if (stale()) return
+      } while (pending.current || saving.current)
+      if (draftInFlight.current.size || volatileDrafts.current.size || deleting.current.size) {
+        window.alert('仍有未完成的操作，暂未退出。')
+        return
+      }
+      frozen.current = true
+      setSigningOut(true)
+      await logoutUser()
+      if (session !== authEpoch.current) return
+      volatileDrafts.current.clear()
+      adoptFresh(blank)
+      hideWorkspace()
+      setError('')
+    } catch (err) {
+      if (err instanceof AdminRequired && session === authEpoch.current) expireSession()
+      else window.alert('未能确认退出登录，请检查连接后重试。')
+    } finally {
+      frozen.current = false
+      logoutLock.current = false
+      setLoggingOut(false)
+      setSigningOut(false)
+    }
   }
 
   async function refreshFromServer() {
+    if (stale() || !(await flush())) return
+    const base = state.current
     const fresh = await serverLibrary()
-    known.current = new Set(knownIds(fresh))
-    dirtySongIds.current.clear()
-    dirtyDict.current = false
-    pending.current = false
-    blocked.current = false
-    clearHistory()
-    show(fresh)
+    if (stale() || state.current !== base || pending.current || blocked.current) return
+    adoptFresh(fresh)
     if (authModeRef.current === 'local') cacheDB(fresh)
-    setStatus('已保存')
   }
 
   useEffect(() => {
     void load()
     const leave = (e: BeforeUnloadEvent) => {
-      if (pending.current || saving.current || blocked.current || draftInFlight.current.size || volatileDrafts.current.size) {
+      if (suspended.current || pending.current || saving.current || blocked.current || draftInFlight.current.size || volatileDrafts.current.size) {
         e.preventDefault()
         e.returnValue = true
       }
@@ -844,7 +999,7 @@ export function useLibrary() {
   useEffect(() => {
     if (!ready) return
     async function sync() {
-      if (document.hidden || blocked.current || draftInFlight.current.size) return
+      if (stale() || document.hidden || blocked.current || draftInFlight.current.size) return
       if (share !== null) {
         await refreshShare(share)
         return
@@ -854,7 +1009,7 @@ export function useLibrary() {
         return
       }
       const base = state.current
-      const stable = () => state.current === base && !pending.current && !saving.current && !blocked.current && !draftInFlight.current.size
+      const stable = () => !stale() && state.current === base && !pending.current && !saving.current && !blocked.current && !draftInFlight.current.size
       try {
         const rev = await serverRevision()
         if (!stable()) return
@@ -864,9 +1019,7 @@ export function useLibrary() {
           if (editing()) return
           const fresh = await serverLibrary()
           if (!stable() || editing()) return
-          known.current = new Set(knownIds(fresh))
-          clearHistory()
-          show(fresh)
+          adoptFresh(fresh)
           if (authModeRef.current === 'local') cacheDB(fresh)
           return
         }
@@ -877,15 +1030,7 @@ export function useLibrary() {
           merge(refreshed.comments.map((comment) => ({ songId: rawSong.id, comment })))
         }
       } catch (e) {
-        if (e instanceof AdminRequired && authModeRef.current === 'users') {
-          volatileDrafts.current.clear()
-          updateAuth('users', null)
-          clearCachedDB()
-          show(blank)
-          setReady(false)
-          requireLogin(true)
-          setError('登录已失效，请重新登录')
-        }
+        if (e instanceof AdminRequired && !stale() && authModeRef.current === 'users') expireSession()
       }
     }
     const interval = setInterval(sync, 20000)
@@ -894,7 +1039,7 @@ export function useLibrary() {
       clearInterval(interval)
       window.removeEventListener('focus', sync)
     }
-  }, [ready, rawSong?.id, rawSong?.shareToken])
+  }, [ready, rawSong?.id, rawSong?.shareToken, session])
 
   const past = useRef<HistoryEntry[]>([]),
     future = useRef<HistoryEntry[]>([]),
@@ -909,6 +1054,7 @@ export function useLibrary() {
     historyChanged((v) => v + 1)
   }
   function choose(value: string) {
+    if (stale()) return
     clearHistory()
     selected.current = value
     setId(value)
@@ -943,6 +1089,33 @@ export function useLibrary() {
       s.updatedAt = now()
     })
   }
+  // Unlike general edits, a brush stroke cannot change the dictionary or any other song.
+  function paintSong(fn: (song: Song) => void, group: string) {
+    if (stale() || blocked.current || isPreviewVersion || share !== null || !canEditFull || !rawSong ||
+        epoch !== historyEpoch.current || deleting.current.has(rawSong.id)) return
+    const prev = state.current
+    const current = activeSong(prev)
+    if (!current || current.id !== rawSong.id) return
+    const song = structuredClone(current)
+    fn(song)
+    song.updatedAt = now()
+    const songs = prev.songs.slice()
+    songs[songs.indexOf(current)] = song
+    const next = { ...prev, songs }
+    if (!group || last.current !== group || past.current.at(-1)?.song.id !== song.id) {
+      past.current = [...past.current.slice(-49), { song: current, dict: [] }]
+    }
+    last.current = group || ''
+    future.current = []
+    show(next)
+    if (userRef.current?.role === 'group_admin') dirtySongIds.current.add(song.id)
+    pending.current = true
+    const cached = authModeRef.current !== 'local' || cachePaint(next, song, [...known.current])
+    setStatus(cached ? '保存中…' : '本地草稿缓存失败 · 正在保存')
+    clearTimeout(timer.current)
+    timer.current = window.setTimeout(flush, 400)
+  }
+
   function undo(redo = false) {
     if (authModeRef.current === 'users' && (userRef.current?.role === 'member' || userRef.current?.role === 'reviewer')) {
       return
@@ -978,12 +1151,24 @@ export function useLibrary() {
     })
   }
 
+  async function inSession<T>(request: () => Promise<T>) {
+    if (stale()) throw Error('会话已切换')
+    try {
+      const result = await request()
+      if (stale()) throw Error('会话已切换')
+      return result
+    } catch (err) {
+      if (err instanceof AdminRequired && !stale()) expireSession()
+      throw err
+    }
+  }
+
   // Scoped direct API actions (used in users mode for group_admin / reviewer, and for order/audio).
   async function saveCommentAction(songId: string, comment: ReviewComment): Promise<ReviewComment> {
     if (authModeRef.current === 'users') {
-      const res = await createCommentApi(songId, comment)
+      const res = await inSession(() => createCommentApi(songId, comment))
       const next = structuredClone(state.current)
-      if (typeof res.rev === 'number') next.rev = res.rev
+      next.rev = continuousRev(res.rev)
       const s = next.songs.find((x) => x.id === songId)
       if (s) {
         const existingIdx = s.comments.findIndex((c) => c.id === res.comment.id)
@@ -1010,9 +1195,9 @@ export function useLibrary() {
     patch: Partial<ReviewComment>
   ): Promise<ReviewComment | undefined> {
     if (authModeRef.current === 'users') {
-      const res = await updateCommentApi(songId, commentId, patch)
+      const res = await inSession(() => updateCommentApi(songId, commentId, patch))
       const next = structuredClone(state.current)
-      if (typeof res.rev === 'number') next.rev = res.rev
+      next.rev = continuousRev(res.rev)
       const s = next.songs.find((x) => x.id === songId)
       if (s) {
         const idx = s.comments.findIndex((c) => c.id === commentId)
@@ -1039,9 +1224,9 @@ export function useLibrary() {
 
   async function deleteCommentAction(songId: string, commentId: string): Promise<void> {
     if (authModeRef.current === 'users') {
-      const res = await deleteCommentApi(songId, commentId)
+      const res = await inSession(() => deleteCommentApi(songId, commentId))
       const next = structuredClone(state.current)
-      if (typeof res.rev === 'number') next.rev = res.rev
+      next.rev = continuousRev(res.rev)
       const s = next.songs.find((x) => x.id === songId)
       if (s) s.comments = s.comments.filter((c) => c.id !== commentId)
       show(next)
@@ -1068,9 +1253,9 @@ export function useLibrary() {
       lineTimestamps?: Array<{ lineId: string; timestamp: number | null }>
     }
   ): Promise<void> {
-    const res = await saveReviewerEditsApi(songId, payload)
+    const res = await inSession(() => saveReviewerEditsApi(songId, payload))
     const next = structuredClone(state.current)
-    if (typeof res.rev === 'number') next.rev = res.rev
+    next.rev = continuousRev(res.rev)
     const idx = next.songs.findIndex((s) => s.id === songId)
     if (idx >= 0) next.songs[idx] = res.song
     show(next)
@@ -1079,19 +1264,17 @@ export function useLibrary() {
   async function saveGroupAction(group: GroupPreset, isNew: boolean, syncSongs = false): Promise<void> {
     if (authModeRef.current === 'users') {
       if (isNew) {
-        const res = await createGroupApi(group)
+        const res = await inSession(() => createGroupApi(group))
         const next = structuredClone(state.current)
-        if (typeof res.rev === 'number') next.rev = res.rev
+        next.rev = continuousRev(res.rev)
         next.groups.push(res.group)
         show(next)
         return
       }
-      if (syncSongs && dirtySongIds.current.size > 0) {
-        await flush()
-      }
-      const res = await updateGroupApi(group, syncSongs)
+      if (syncSongs && (!(await flush()) || stale())) throw Error('当前修改尚未保存，已取消同步')
+      const res = await inSession(() => updateGroupApi(group, syncSongs))
       const next = structuredClone(state.current)
-      if (typeof res.rev === 'number') next.rev = res.rev
+      next.rev = continuousRev(res.rev)
       const gIdx = next.groups.findIndex((g) => g.id === group.id)
       if (gIdx >= 0) next.groups[gIdx] = res.group
       else next.groups.push(res.group)
@@ -1114,9 +1297,9 @@ export function useLibrary() {
 
   async function deleteGroupAction(groupId: string): Promise<void> {
     if (authModeRef.current === 'users') {
-      const res = await deleteGroupApi(groupId)
+      const res = await inSession(() => deleteGroupApi(groupId))
       const next = structuredClone(state.current)
-      if (typeof res.rev === 'number') next.rev = res.rev
+      next.rev = continuousRev(res.rev)
       next.groups = next.groups.filter((g) => g.id !== groupId)
       next.songs = next.songs.filter((s) => s.groupId !== groupId)
       show(next)
@@ -1134,15 +1317,29 @@ export function useLibrary() {
 
   async function deleteSongAction(songId: string): Promise<string> {
     if (authModeRef.current === 'users' && userRef.current?.role === 'group_admin') {
-      dirtySongIds.current.delete(songId)
-      const res = await deleteSongScoped(songId)
-      const next = structuredClone(state.current)
-      if (typeof res.rev === 'number') next.rev = res.rev
-      next.songs = next.songs.filter((s) => s.id !== songId)
-      show(next)
-      const nextId = next.songs[0]?.id || ''
-      if (songId === rawSong?.id) choose(nextId)
-      return nextId
+      if (stale() || blocked.current || deleting.current.size) throw Error('操作进行中，请稍后再试')
+      if (saving.current && !(await saving.current)) throw Error('请先保存当前修改')
+      if (stale() || blocked.current) throw Error('操作已取消')
+      deleting.current.add(songId)
+      clearTimeout(timer.current)
+      try {
+        const res = await conditionalWrite(songId, rev => deleteSongScoped(songId, rev), true)
+        if (stale()) return ''
+        dirtySongIds.current.delete(songId)
+        const without = (db: WorkbenchDB) => db.songs.filter(s => s.id !== songId)
+        baseline.current = { ...baseline.current, songs: without(baseline.current) }
+        const next = { ...state.current, rev: continuousRev(res.rev), songs: without(state.current) }
+        show(next)
+        const nextId = next.songs[0]?.id || ''
+        if (songId === rawSong?.id) choose(nextId)
+        return nextId
+      } catch (err) {
+        if (err instanceof ConflictError || err instanceof AdminRequired) saveFailure(err)
+        throw err
+      } finally {
+        deleting.current.delete(songId)
+        if (!stale() && !blocked.current && pending.current) timer.current = window.setTimeout(flush, 400)
+      }
     }
     let nextId = ''
     commit((d) => {
@@ -1184,17 +1381,17 @@ export function useLibrary() {
     show(next)
     if (authModeRef.current === 'users') {
       try {
-        const res = await saveLibraryOrderApi(payload)
+        const res = await inSession(() => saveLibraryOrderApi(payload))
         applyServerRev(res.rev)
       } catch (err) {
-        show(prev)
+        if (!stale() && state.current === next) show(prev)
         throw err
       }
     } else {
       try {
-        const res = await saveLibraryOrderApi(payload)
+        const res = await inSession(() => saveLibraryOrderApi(payload))
         applyServerRev(res.rev)
-        if (authModeRef.current === 'local') cacheDB(state.current)
+        cacheLocalUpdate()
       } catch {
         commit((d) => {
           d.groups = next.groups
@@ -1208,14 +1405,17 @@ export function useLibrary() {
   }
 
   function applyAudioTracks(songId: string, audioTracks: AudioTrack[], rev?: number) {
+    if (stale()) return
     const next = structuredClone(state.current)
-    if (typeof rev === 'number') next.rev = rev
+    next.rev = continuousRev(rev)
     const s = next.songs.find((x) => x.id === songId)
     if (s) s.audioTracks = audioTracks
     show(next)
+    cacheLocalUpdate()
   }
 
   function applyGroupLlmStatus(groupId: string, llm: GroupPreset['llm']) {
+    if (stale()) return
     const next = structuredClone(state.current)
     const g = next.groups.find((x) => x.id === groupId)
     if (g) g.llm = llm
@@ -1266,6 +1466,9 @@ export function useLibrary() {
     load,
     loginWithPassword,
     logout,
+    loggingOut,
+    signingOut,
+    conflictDetail,
     refreshFromServer,
     conflict,
     keepServer,
@@ -1273,6 +1476,7 @@ export function useLibrary() {
     clearHistory,
     choose,
     change,
+    paintSong,
     commit,
     flush,
     undo,

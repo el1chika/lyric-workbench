@@ -105,11 +105,17 @@ function UserLoginScreen({
 
 export default function App() {
   const lib = useLibrary()
+  // The library can retain a draft across reauthentication; UI state and credentials must not survive it.
+  const session = lib.login ? 'login' : JSON.stringify([lib.authMode, lib.currentUser?.id, lib.currentUser?.role, lib.isReadOnlyMember])
+  return <SessionWorkspace key={session} lib={lib} />
+}
+
+function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   const { db, ready, error, change, commit, undo, canUndo, canRedo } = lib
   const song = lib.song || empty
   const rawSong = lib.rawSong || empty
   const shared = share !== null
-  const [mode, setMode] = useState<WorkspaceMode>(shared ? 'review' : 'edit')
+  const [mode, setMode] = useState<WorkspaceMode>(shared || lib.isReadOnlyMember ? 'review' : 'edit')
   const [collapsed, collapse] = useState(() => window.innerWidth <= 1050)
   const [copyId, setCopyId] = useState('')
   const dialogSeq = useRef(0)
@@ -141,24 +147,14 @@ export default function App() {
 
   const workspaceTarget = JSON.stringify([lib.currentUser?.id, rawSong.id, lib.memberDraft?.versionId])
   const workspaceTargetRef = useRef(workspaceTarget)
-  useLayoutEffect(() => { workspaceTargetRef.current = workspaceTarget }, [workspaceTarget])
+  useLayoutEffect(() => {
+    workspaceTargetRef.current = workspaceTarget
+    return () => { workspaceTargetRef.current = '' }
+  }, [workspaceTarget])
 
-  const lastUserIdRef = useRef<string | undefined>(undefined)
-  useEffect(() => {
-    if (!lib.ready || shared) return
-    const uid = lib.currentUser?.id
-    if (uid && uid !== lastUserIdRef.current) {
-      lastUserIdRef.current = uid
-      if (lib.isReadOnlyMember) setMode('review')
-      else setMode('edit')
-    } else if (!uid) {
-      lastUserIdRef.current = undefined
-    }
-  }, [lib.ready, lib.currentUser?.id, lib.isReadOnlyMember, shared])
-
-  useEffect(() => {
-    document.title = song.title ? song.title + ' · 歌词工作台' : '歌词工作台 · Lyric Workbench'
-  }, [song.title])
+  useLayoutEffect(() => {
+    document.title = !lib.login && ready && song.title ? song.title + ' · 歌词工作台' : '歌词工作台 · Lyric Workbench'
+  }, [lib.login, ready, song.title])
   useEffect(
     () => () => {
       clearTimeout(timeout.current)
@@ -264,7 +260,7 @@ export default function App() {
     }
   }
   useWindowKey((e) => {
-    if (!ready || lib.conflict || shared || document.querySelector('dialog[open]')) return
+    if (!ready || lib.login || lib.signingOut || lib.conflict || shared || document.querySelector('dialog[open]')) return
     const shortcut = e.ctrlKey || e.metaKey
     const key = e.key.toLowerCase()
     if (shortcut && key === 's' && lib.canEditAssignOnly) {
@@ -337,8 +333,13 @@ export default function App() {
     return (
       <div className="empty">
         <h2>本地草稿与服务器版本冲突</h2>
-        <p>已暂停保存。继续前会在本机备份整份草稿，服务器上的歌曲和设置将保留。</p>
-        {lib.conflict.songs.length > 0 && (
+        {lib.authMode === 'users' ? (
+          <p>已暂停保存。请先下载草稿，刷新或关闭页面会丢失未保存的修改。</p>
+        ) : (
+          <p>已暂停保存。继续前会在本机备份整份草稿，服务器上的歌曲和设置将保留。</p>
+        )}
+        {lib.conflictDetail && <p role="alert">{lib.conflictDetail}</p>}
+        {lib.authMode === 'local' && lib.conflict.songs.length > 0 && (
           <div className="flex">
             <select aria-label="选择要保留的本地歌曲" value={copyId} onChange={e => setCopyId(e.target.value)}>
               <option value="">选择本地歌曲</option>
@@ -352,10 +353,10 @@ export default function App() {
           className="border"
           onClick={() => exportFullBackup(lib.conflict!)}
         >
-          下载本地草稿
+          {lib.authMode === 'users' ? '下载脱敏草稿' : '下载本地草稿'}
         </button>
         <button className="border" disabled={lib.recovering} onClick={() => void lib.keepServer()}>
-          备份草稿并打开服务器版本
+          {lib.authMode === 'users' ? '放弃全部本地修改并打开服务器版本' : '备份草稿并打开服务器版本'}
         </button>
       </div>
     )
@@ -412,6 +413,7 @@ export default function App() {
     notify,
     compose,
     change,
+    paintSong: lib.paintSong,
     commit,
     apiKey,
     undo,
@@ -445,6 +447,8 @@ export default function App() {
     canReorderSongs: lib.canReorderSongs,
     canManageSettings: lib.canManageSettings,
     logout: lib.logout,
+    loggingOut: lib.loggingOut,
+    signingOut: lib.signingOut,
     viewAssignVersionId: lib.viewAssignVersionId,
     setViewAssignVersionId: lib.setViewAssignVersionId,
     isPreviewVersion: lib.isPreviewVersion,
@@ -469,7 +473,7 @@ export default function App() {
   }
   return (
     <Studio.Provider value={context}>
-      <div className={'app ' + mode + (shared ? ' shared' : '')}>
+      <div className={'app ' + mode + (shared ? ' shared' : '')} inert={lib.signingOut}>
         {shared && lib.shareExpired && (
           <div
             role="alert"
@@ -557,7 +561,7 @@ export default function App() {
                       <KeyRound />
                       修改密码
                     </button>
-                    <button className="border" onClick={() => void lib.logout()}>
+                    <button className="border" disabled={lib.loggingOut} onClick={() => void lib.logout()}>
                       <LogOut />
                       退出登录
                     </button>

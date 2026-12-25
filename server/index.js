@@ -231,6 +231,11 @@ app.use('/api', (req, res, next) => {
   const openAuthRoute = (read && /^\/auth\/me\/?$/i.test(req.path)) ||
     (req.method === 'POST' && /^\/auth\/(?:login|logout)\/?$/i.test(req.path))
   req.user = auth.authenticate(req)
+  // Cookies are shared between tabs. A tab may reject a changed identity, never grant one.
+  const expectedUser = req.get('x-workbench-user')
+  if (!publicRoute && expectedUser !== undefined && expectedUser !== req.user?.id) {
+    return res.status(401).json({ error: '登录账号已改变，请重新登录', authMode: auth.mode })
+  }
   if (auth.mode === 'users' && !publicRoute && !openAuthRoute && !req.user) {
     return res.status(401).json({ error: 'Login required', authMode: 'users' })
   }

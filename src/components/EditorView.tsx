@@ -36,7 +36,8 @@ import {
   parseTime,
   now,
 } from '../lib/song'
-import { setActiveAssignVersion, syncActiveVersionFromTokens } from '../lib/assignVersions'
+import { setActiveAssignVersion } from '../lib/assignVersions'
+import { paintRange, tokensInRange, type PaintPoint } from '../lib/paint'
 import { formatLrcTime } from '../lib/kana'
 import { tokenizeLines } from '../lib/api'
 import RubyLine, { defaults, RubySwitch, type RubyMode } from './RubyLine'
@@ -259,7 +260,6 @@ function Inspector({
     </aside>
   )
 }
-type Point = { id: string; i: number }
 type EditingToken = { lineId: string; tokenId: string }
 export default function EditorView({ open }: { open: OpenDialog }) {
   const {
@@ -270,6 +270,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     select,
     jump,
     change,
+    paintSong,
     compose,
     playingLine,
     playAt,
@@ -312,7 +313,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   const [busy, working] = useState(false)
   const [moveMenuLineId, setMoveMenuLineId] = useState<string | null>(null)
   const [menuPos, setMenuPos] = useState<'end' | 'start'>('end')
-  const anchor = useRef<Point>(undefined),
+  const anchor = useRef<PaintPoint>(undefined),
     drag = useRef<string>(''),
     paintedDownRef = useRef(false)
   const mountedRef = useRef(true)
@@ -400,24 +401,10 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     jump(lineId)
     notify(`已将 ${oldCode} 移至 ${targetSec.code} (${position === 'start' ? '开头' : '末尾'})`)
   }
-  function applyPaint(id: string, i: number, shiftKey: boolean, groupKey?: string) {
-    const from = shiftKey ? anchor.current : undefined
-    function tokensInRange(target: typeof song) {
-      const rows = linesOf(target)
-      const tokens = rows.flatMap((l) => l.tokens)
-      const first = rows.find((l) => l.id === from?.id)
-      const last = rows.find((l) => l.id === id)
-      if (!last?.tokens.length) return []
-      const bounds = (l: LyricLine, n: number) =>
-        word ? [tokens.indexOf(l.tokens[n])] : [tokens.indexOf(l.tokens[0]), tokens.indexOf(l.tokens.at(-1)!)]
-      const range = [
-        ...bounds(last, i),
-        ...(first && from && (!word || first.tokens[from.i]) ? bounds(first, from.i) : []),
-      ].filter((n) => n >= 0)
-      return range.length ? tokens.slice(Math.min(...range), Math.max(...range) + 1) : []
-    }
+  function applyPaint(id: string, i: number, shiftKey: boolean, groupKey: string) {
+    const range = { word, from: shiftKey ? anchor.current : undefined, to: { id, i } }
     if (canEditAssignOnly) {
-      const slice = tokensInRange(song)
+      const slice = tokensInRange(song, range)
       if (!slice.length) return
       updateMemberDraftAssignments(draft => {
         for (const token of slice) {
@@ -426,12 +413,9 @@ export default function EditorView({ open }: { open: OpenDialog }) {
         }
       }, groupKey)
     } else if (allowFullEdit) {
-      change(s => {
-        for (const token of tokensInRange(s)) token.assign = active?.length ? [...active] : undefined
-        syncActiveVersionFromTokens(s)
-      }, groupKey)
+      paintSong(s => paintRange(s, range, active), groupKey)
     }
-    anchor.current = { id, i }
+    anchor.current = range.to
     select(id)
   }
   function paint(e: PointerEvent<HTMLDivElement>, id: string, start: boolean) {
