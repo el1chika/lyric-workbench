@@ -316,7 +316,7 @@ export function assignSectionColumns(sections) {
 /**
  * Offline rule-based parser for raw Japanese lyrics + optional Chinese translation.
  */
-export function parseStructureByRules(rawLyrics, rawTranslation = '') {
+export function parseStructureByRules(rawLyrics, rawTranslation = '', prepared) {
   const splitLines = (text) =>
     String(text || '')
       .replace(/\r\n?/g, '\n')
@@ -324,7 +324,7 @@ export function parseStructureByRules(rawLyrics, rawTranslation = '') {
       .split('\n')
       .map((l) => l.trim())
 
-  const lrc = parseLrc(rawLyrics, rawTranslation, parseSectionHeader)
+  const lrc = prepared ?? parseLrc(rawLyrics, rawTranslation, parseSectionHeader)
   const original = lrc.isLrc ? lrc.rows.map(row => row.jp) : splitLines(rawLyrics)
   const translated = !lrc.isLrc && rawTranslation ? splitLines(rawTranslation) : []
 

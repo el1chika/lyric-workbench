@@ -174,5 +174,11 @@ export function parseLrc(source, translation = '', parseHeader = () => null) {
   const pairedCount = translated.length ? 0 : pairRows(raw)
   const rows = manual.length ? alignManual(raw, manual, offset, readTags(translated).offset) : expand(raw, offset)
   if (rows.reduce((n, row) => n + row.jp.length + row.cn.length, 0) > 50000) limitExceeded()
-  return { isLrc: true, hasTiming: rows.some(row => row.timestamp !== undefined), metadata, rows, pairedCount }
+  return {
+    isLrc: true,
+    hasTiming: rows.some(row => row.timestamp !== undefined) || manual.some(row => row.times.length > 0),
+    metadata,
+    rows,
+    pairedCount,
+  }
 }

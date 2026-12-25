@@ -12,8 +12,8 @@ import {
   isTimeoutError,
   describeNetworkError,
 } from './llm.js'
-import { parseStructureByRules, buildStructurePrompt, sanitizeLlmStructure } from './structure.js'
-import { LrcAlignmentError } from './lrc.js'
+import { parseSectionHeader, parseStructureByRules, buildStructurePrompt, sanitizeLlmStructure } from './structure.js'
+import { LrcAlignmentError, parseLrc } from './lrc.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
@@ -1712,17 +1712,18 @@ app.post('/api/llm-structure', llmAccess, async (req, res) => {
       return res.status(413).json({ error: '最多 500 行、50000 字符' })
     }
 
+    let prepared
     let offline
     try {
-      offline = parseStructureByRules(lyrics, translation)
+      prepared = parseLrc(lyrics, translation, parseSectionHeader)
+      offline = parseStructureByRules(lyrics, translation, prepared)
     } catch (error) {
       if (error instanceof LrcAlignmentError) return res.status(400).json({ error: error.message })
       if (error instanceof RangeError) return res.status(413).json({ error: error.message })
       throw error
     }
     if (mode === 'rules' || !offline.sections.length) return res.json(offline)
-    const locked = offline.sections.some(section => section.lines.some(line => line.timestamp !== undefined))
-      ? offline : undefined
+    const locked = prepared.hasTiming ? offline : undefined
 
     const cfg = requestLlmConfig(req, res, llm)
     apiKey = cfg.apiKey

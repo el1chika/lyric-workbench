@@ -179,3 +179,16 @@ test('a third occurrence inside a multi-label line makes a bilingual-looking pai
     assert.deepEqual(lines(parse('[00:12:34]Hello')), [{ jp: 'Hello', cn: '', timestamp: 12.34 }])
   }
 })
+
+test('timed manual translations lock AI alignment without inventing times for plain originals', async () => {
+  const { parseLrc } = await import('../server/lrc.js')
+  const source = 'Hello\nBye', translation = '[00:10]你好\n[00:20]再见'
+  const prepared = parseLrc(source, translation)
+  assert.equal(prepared.hasTiming, true)
+  const locked = parseStructureByRules(source, translation, prepared)
+  assert.doesNotMatch(buildStructurePrompt(source, translation, locked), /\[00:10\]/)
+  assert.deepEqual(lines(sanitizeLlmStructure(ai(['Hello', 'Bye']), locked)), [
+    { jp: 'Hello', cn: '你好' }, { jp: 'Bye', cn: '再见' },
+  ])
+  assert.equal(parseLrc(source, '你好\n再见').hasTiming, false)
+})
