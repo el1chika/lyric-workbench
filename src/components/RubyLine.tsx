@@ -1,5 +1,6 @@
 import { Fragment, type ReactNode } from 'react'
 import { getAssignmentStyle, getUniformLineAssign } from '../lib/assign'
+import { isMemberLine, isMemberToken } from '../lib/practice'
 import { splitRubySegments, tokenRomaji } from '../lib/kana'
 import { VOCAL_MARK_LABELS } from '../lib/export'
 import type { LyricLine, Member, SongLanguage } from '../types'
@@ -68,6 +69,8 @@ export default function RubyLine({
   interactive = false,
   focusable = true,
   tokenLevel = false,
+  focusMemberId,
+  includeAll = true,
   badges,
 }: {
   line: LyricLine
@@ -77,10 +80,14 @@ export default function RubyLine({
   interactive?: boolean
   focusable?: boolean
   tokenLevel?: boolean
+  focusMemberId?: string
+  includeAll?: boolean
   badges?: ReactNode
 }) {
   const uniform = options.colors && !tokenLevel ? getUniformLineAssign(line.tokens) : undefined
   const full = paint(uniform, members)
+  const focusClass = (mine: boolean) => mine ? ' focusSelf' : ' focusDim'
+  const lineFocus = focusMemberId && uniform ? focusClass(isMemberLine(line, focusMemberId, includeAll)) : ''
   const isZh = language === 'zh'
   const isEn = line.isEnglish || language === 'en'
   const isJapanese = !language || language === 'ja'
@@ -92,16 +99,17 @@ export default function RubyLine({
         lang={line.isEnglish ? 'en' : songHtmlLang(language)}
         className={'jp' + (isEn ? ' en' : '') + (isZh && !line.isEnglish ? ' zh' : '')}
       >
-        <span {...full} className={'phrase' + full.className}>
+        <span {...full} className={'phrase' + full.className + lineFocus}>
           {line.tokens.map((t, i) => {
             const roman = effectiveRubyMode === 'romaji' ? tokenRomaji(t) : ''
             const segments = effectiveRubyMode === 'kana' ? splitRubySegments(t.surface, t.reading) : [{text:t.surface,rt:roman}]
             const part = paint(options.colors && !uniform ? t.assign : undefined, members)
+            const tokenFocus = focusMemberId && !uniform ? focusClass(isMemberToken(t, focusMemberId, includeAll)) : ''
             return (
               <Fragment key={t.id}>
                 <span
                   {...part}
-                  className={'token' + (roman ? ' latinRuby' : '') + part.className}
+                  className={'token' + (roman ? ' latinRuby' : '') + part.className + tokenFocus}
                   data-token={interactive ? i : undefined}
                   role={interactive && focusable ? 'button' : undefined}
                   tabIndex={interactive && focusable ? 0 : undefined}

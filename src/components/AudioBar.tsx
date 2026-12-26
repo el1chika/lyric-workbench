@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react'
+import { useEffect, useLayoutEffect, useState, useRef } from 'react'
 import {
   Pause,
   Play,
@@ -18,7 +18,8 @@ import { linesOf } from '../lib/song'
 import { songAudioUrl } from '../lib/api'
 
 export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) {
-  const { audio, song, rawSong, shared, mode, selected, nextLine, stamp, notify, canEditLight } = useStudio()
+  const { audio, song, rawSong, shared, mode, selected, nextLine, stamp, notify, canEditLight,
+    loopRange, setLoopRange, clearLoop: clearRange } = useStudio()
   const serverTracks = shared ? [] : rawSong.audioTracks || []
   const defaultTrack = serverTracks.find((t) => t.isDefault) || serverTracks[0]
   const canShortcutStamp = canEditLight && (mode === 'edit' || mode === 'booth')
@@ -39,8 +40,9 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
     }
   })
   const [muted, setMuted] = useState(false)
-  const [a, setA] = useState<number>(),
-    [b, setB] = useState<number>()
+  const [pendingA, setPendingA] = useState<number>()
+  const a = loopRange?.start ?? pendingA
+  const b = loopRange?.end
   const [playing, setPlaying] = useState(false)
   const loopTargetRef = useRef<number | null>(null)
   const loop = a !== undefined && b !== undefined
@@ -59,6 +61,15 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
 
   const activeServerTrack = serverTracks.find((t) => t.id === selectedTrackId)
   const src = localBlobUrl || (activeServerTrack ? songAudioUrl(song.id, activeServerTrack.id) : '')
+
+  // A selected server track can disappear without a switch event (e.g. deletion in the track dialog).
+  useLayoutEffect(() => {
+    resetTransport()
+  }, [src])
+  useLayoutEffect(() => {
+    if (loopRange) setPendingA(undefined)
+    loopTargetRef.current = null
+  }, [loopRange])
 
   const lines = linesOf(song)
     .filter((l) => l.timestamp !== undefined)
@@ -91,8 +102,8 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
   }
   function clearLoop() {
     loopTargetRef.current = null
-    setA(undefined)
-    setB(undefined)
+    setPendingA(undefined)
+    clearRange()
   }
   function resetTransport() {
     setPlaying(false)
@@ -108,7 +119,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
       loopTargetRef.current = target
     } else {
       loopTargetRef.current = null
-      if (loop && (target < a - 0.05 || target > b + 0.05)) {
+      if (loop && (target < a || target >= b)) {
         clearLoop()
       }
     }
@@ -175,7 +186,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
             return
           }
           loopTargetRef.current = null
-          if (loop && (cur < a - 0.05 || cur > b + 0.05)) {
+          if (loop && (cur < a || cur >= b)) {
             clearLoop()
           }
         }}
@@ -184,7 +195,11 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
             loopTargetRef.current = null
           }
         }}
-        onDurationChange={(e) => setDuration(readDuration(e.currentTarget))}
+        onDurationChange={(e) => {
+          const next = readDuration(e.currentTarget)
+          setDuration(next)
+          if (loop && b > next) clearLoop()
+        }}
         onLoadedMetadata={(e) => {
           setDuration(readDuration(e.currentTarget))
           e.currentTarget.playbackRate = speed
@@ -201,7 +216,6 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
         onChange={(e) => {
           const file = e.target.files?.[0]
           if (!file) return
-          resetTransport()
           setLocalBlobUrl(URL.createObjectURL(file))
           setLocalName(file.name)
           e.target.value = ''
@@ -218,7 +232,6 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
               picker.current?.click()
               return
             }
-            resetTransport()
             setLocalBlobUrl('')
             setLocalName('')
             setSelectedTrackId(val)
@@ -334,7 +347,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
           </option>
         ))}
       </select>
-      <div className="loop flex">
+      <div className="loop flex" title={loopRange?.label}>
         <Repeat2 />
         <button
           title={'设定 A ' + formatTime(a)}
@@ -342,9 +355,8 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
           disabled={!duration}
           onClick={() => {
             if (!audio.current) return
-            loopTargetRef.current = null
-            setA(audio.current.currentTime)
-            setB(undefined)
+            clearLoop()
+            setPendingA(audio.current.currentTime)
           }}
         >
           A
@@ -355,11 +367,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
           disabled={a === undefined}
           onClick={() => {
             const el = audio.current
-            if (!el) return
-            const end = el.currentTime
-            if (end <= a!) return notify('B 点应晚于 A 点')
-            setB(end)
-            seek(a!, true)
+            if (el && a !== undefined) setLoopRange(a, el.currentTime)
           }}
         >
           B

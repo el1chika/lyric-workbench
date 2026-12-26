@@ -28,7 +28,7 @@ import { now, uid } from '../lib/song'
 
 const tabs = [
   ['edit', '编辑·歌割', NotebookPen],
-  ['booth', '录音提词', Mic2],
+  ['booth', '提词·练习', Mic2],
   ['review', '后期批阅', MessageSquareText],
   ['sheet', '排版·导出', FileText],
 ] as const

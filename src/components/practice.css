@@ -1,0 +1,94 @@
+.boothControls .practiceControls {
+  justify-content: center;
+  gap: 6px 14px;
+  flex-basis: 100%;
+  min-width: 0;
+  color: var(--text);
+  font-size: 13px;
+}
+.practiceControls select {
+  max-width: min(42vw, 15em);
+  padding-block: 5px;
+  color: var(--ink);
+  background: var(--paper);
+}
+.practiceControls .practiceNav {
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: center;
+}
+.practiceCue:not(:empty) {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 12px;
+  padding: 9px 16px;
+  color: var(--play-tag-fg);
+  background: var(--play-tag-bg);
+  font-size: 16px;
+}
+.practiceCue strong { flex: none; }
+.practiceCue span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.practiceEmpty {
+  margin: 3rem auto;
+  padding-inline: 16px;
+  color: var(--text);
+  text-align: center;
+}
+.boothText .focusSelf {
+  font-weight: 720;
+  text-decoration: underline solid var(--accent) 0.075em;
+  text-underline-offset: 0.18em;
+}
+.boothText .focusDim { opacity: 0.5; }
+.boothText header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.boothText .practiceLoop,
+.practiceAside {
+  font: 500 12px/1.4 var(--font-ui);
+  color: var(--text);
+}
+.boothText .practiceLoop {
+  gap: 5px;
+  padding: 6px 8px;
+  min-height: 32px;
+}
+.boothText .practiceLoop[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--tint);
+}
+.practiceAside {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.practiceNotes, .practiceLead {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--hover);
+}
+.practiceNotes { color: var(--accent); background: var(--tint); }
+.boothText.dual .cue:has(.practiceAside) { flex-wrap: wrap; gap: 4px; }
+.boothText.dual .cue:has(.practiceAside) .cueBody { flex-basis: 100%; }
+.boothText.dual .practiceAside { margin-left: auto; flex-direction: row; flex-wrap: wrap; }
+@media (max-width: 760px) {
+  .boothControls .practiceControls { gap: 5px 9px; }
+  .practiceCue:not(:empty) { font-size: 14px; padding: 7px 10px; gap: 8px; }
+  .boothText .cue:has(.practiceAside) { flex-wrap: wrap; gap: 4px; }
+  .boothText .cue:has(.practiceAside) .cueBody { flex-basis: 100%; }
+  .boothText .practiceAside { margin-left: auto; flex-direction: row; flex-wrap: wrap; }
+  .boothText .practiceLoop { min-height: 36px; }
+}

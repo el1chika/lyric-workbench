@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { exportFullBackup } from './lib/export'
-import { Studio, editable, useWindowKey, type CommentDraft } from './components/ui'
+import { Studio, editable, useWindowKey, type CommentDraft, type LoopRange } from './components/ui'
+import { loopProblem } from './lib/practice'
 import Sidebar from './components/Sidebar'
 import TopBar from './components/TopBar'
 import AudioBar from './components/AudioBar'
@@ -138,6 +139,12 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   const [selectedId, select] = useState('')
   const [playingLine, onLine] = useState<string>()
   const audio = useRef<HTMLAudioElement>(null)
+  const [loopRange, updateLoop] = useState<LoopRange | null>(null)
+  const [boothFiltered, setBoothFiltered] = useState(false)
+  useLayoutEffect(() => {
+    updateLoop(null)
+    onLine(undefined)
+  }, [song.id])
   const lines = linesOf(song)
   const index = Math.max(0, lines.findIndex((l) => l.id === selectedId))
   const selected = lines[index]
@@ -175,6 +182,22 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
     onLine(undefined)
     if (window.innerWidth <= 1050) collapse(true)
   }
+  function clearLoop() {
+    updateLoop(null)
+  }
+  function setLoopRange(start: number, end: number, label?: string) {
+    const el = audio.current
+    const problem = !el?.src ? '请先加载 Demo 音频'
+      : !Number.isFinite(el.duration) || el.duration <= 0 ? '请等待音频时长加载完成'
+      : loopProblem(start, end, el.duration)
+    if (problem) {
+      notify(problem)
+      return false
+    }
+    updateLoop({ start, end, label })
+    playAt(start)
+    return true
+  }
   function playAt(sec: number) {
     if (!Number.isFinite(sec) || sec < 0) return notify('时间码无效')
     const el = audio.current
@@ -193,6 +216,7 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   }
   function stamp(target: LyricLine | undefined = selected, restamp = false) {
     if (shared || !lib.canEditLight || !target) return
+    if (mode === 'booth' && boothFiltered) return notify('请先开启打点模式，显示全部歌词后再打点')
     const player = audio.current
     if (!player?.src || !player.readyState) return notify('请先加载 Demo 音频')
     const time = player.currentTime
@@ -409,6 +433,9 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
     jump,
     audio,
     playAt,
+    loopRange,
+    setLoopRange,
+    clearLoop,
     playingLine,
     notify,
     compose,
@@ -512,7 +539,7 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
                   {mode === 'edit' ? (
                     <EditorView open={open} />
                   ) : mode === 'booth' ? (
-                    <BoothView />
+                    <BoothView onFilterChange={setBoothFiltered} />
                   ) : mode === 'review' ? (
                     <ReviewView />
                   ) : (
