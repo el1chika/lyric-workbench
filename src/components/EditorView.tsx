@@ -42,6 +42,7 @@ import { formatLrcTime } from '../lib/kana'
 import { tokenizeLines } from '../lib/api'
 import RubyLine, { defaults, RubySwitch, type RubyMode } from './RubyLine'
 import TokenPopover from './TokenPopover'
+import AssignInsights from './AssignInsights'
 import type { OpenDialog } from './Modals'
 
 function Reorder({ section, line }: { section: LyricSection; line?: LyricLine }) {
@@ -76,7 +77,7 @@ function Reorder({ section, line }: { section: LyricSection; line?: LyricLine })
   )
 }
 
-function Inspector({
+function LineProperties({
   open,
   hide,
   onMoveLine,
@@ -119,13 +120,10 @@ function Inspector({
   }
   const time = l?.timestamp === undefined ? '' : formatLrcTime(l.timestamp).slice(1, -1)
   return (
-    <aside className="inspector">
+    <>
       <header>
         <SlidersHorizontal />
-        行属性<small>{l?.code}</small>
-        <button title="收起属性" className="push" onClick={hide}>
-          <PanelRight />
-        </button>
+        当前行<small>{l?.code}</small>
       </header>
       {l && section && (
         <section key={l.id}>
@@ -247,9 +245,11 @@ function Inspector({
           <button
             className={section === s ? 'active' : ''}
             key={s.id}
-            onClick={() =>
-              s.lines.length ? jump(s.lines[0].id) : document.getElementById('sec-' + s.id)?.scrollIntoView()
-            }
+            onClick={() => {
+              if (s.lines.length) jump(s.lines[0].id)
+              else document.getElementById('sec-' + s.id)?.scrollIntoView()
+              if (window.innerWidth <= 1100) hide()
+            }}
           >
             <b>{s.code}</b>
             {s.label}
@@ -257,7 +257,7 @@ function Inspector({
           </button>
         ))}
       </div>
-    </aside>
+    </>
   )
 }
 type EditingToken = { lineId: string; tokenId: string }
@@ -308,7 +308,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   const [multi, setMulti] = useState(false),
     [word, setWord] = useState(false)
   const [rubyMode, setRubyMode] = useState<RubyMode>('kana')
-  const [inspect, setInspect] = useState(() => innerWidth >= 1100)
+  const [inspect, setInspect] = useState(() => window.innerWidth > 1100)
   const [editing, setEditing] = useState<EditingToken>()
   const [busy, working] = useState(false)
   const [moveMenuLineId, setMoveMenuLineId] = useState<string | null>(null)
@@ -573,7 +573,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
             <Redo2 />
           </button>
           {allowFullEdit && !inspect && (
-            <button className="inspectToggle" title="行属性与段落工具" aria-label="歌割与工具" onClick={() => setInspect(true)}>
+            <button className="inspectToggle" title="行属性、歌割统计与体检" aria-label="歌割与工具" onClick={() => setInspect(true)}>
               <PanelRight />
               <span className="inspectToggleLabel">歌割与工具</span>
             </button>
@@ -677,10 +677,10 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                   )}
                 </>
               )}
-              {!allowFullEdit && canEditLight && !inspect && (
-                <button className="inspectToggle border" title="行属性与段落导航" onClick={() => setInspect(true)}>
+              {!allowFullEdit && !inspect && (
+                <button className="inspectToggle border" title={canEditLight ? '行属性、歌割统计与体检' : '歌割统计与体检'} onClick={() => setInspect(true)}>
                   <PanelRight />
-                  <span>行属性</span>
+                  <span>{canEditLight ? '歌割与工具' : '歌割统计与体检'}</span>
                 </button>
               )}
             </header>
@@ -891,10 +891,12 @@ export default function EditorView({ open }: { open: OpenDialog }) {
             )}
           </div>
         </div>
-        {inspect && canEditLight && (
+        {inspect && (
           <>
             <div className="inspectorShade" aria-hidden="true" onClick={() => setInspect(false)} />
-            <Inspector open={open} hide={() => setInspect(false)} onMoveLine={handleMoveLine} />
+            <AssignInsights hide={() => setInspect(false)}>
+              {canEditLight && <LineProperties open={open} hide={() => setInspect(false)} onMoveLine={handleMoveLine} />}
+            </AssignInsights>
           </>
         )}
       </div>
