@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import { MessageSquarePlus, Trash2, Pencil, Copy, Download, Upload, Clock3 } from 'lucide-react'
 import { useStudio, copyText, Search, selectedQuote, LineMeta, CheckBox } from './ui'
 import RubyLine, { defaults, RubySwitch, type RubyMode } from './RubyLine'
@@ -11,6 +11,35 @@ import {
   downloadBlob,
 } from '../lib/export'
 import type { ReviewComment } from '../types'
+
+export const ShareExpiredContext = createContext(false)
+
+const REVIEW_PREFS_KEY = 'lyric-workbench:review-prefs'
+
+type ReviewPrefs = {
+  layout: 'inline' | 'split'
+  rubyMode: RubyMode
+  onlyNoted: boolean
+}
+
+function readReviewPrefs(): ReviewPrefs {
+  const fallback: ReviewPrefs = { layout: 'inline', rubyMode: 'kana', onlyNoted: false }
+  try {
+    const raw = localStorage.getItem(REVIEW_PREFS_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return fallback
+    const layout = parsed.layout === 'split' ? 'split' : 'inline'
+    const rubyMode: RubyMode =
+      parsed.rubyMode === 'off' || parsed.rubyMode === 'romaji' || parsed.rubyMode === 'kana'
+        ? parsed.rubyMode
+        : 'kana'
+    const onlyNoted = typeof parsed.onlyNoted === 'boolean' ? parsed.onlyNoted : false
+    return { layout, rubyMode, onlyNoted }
+  } catch {
+    return fallback
+  }
+}
 
 const cycle = ['open', 'modified', 'resolved'] as const
 const MAX_IMPORT_BYTES = 2 * 1024 * 1024
@@ -116,14 +145,24 @@ export default function ReviewView() {
     updateCommentAction,
     deleteCommentAction,
   } = useStudio()
+  const shareExpired = useContext(ShareExpiredContext)
+  const [initialPrefs] = useState(readReviewPrefs)
   const [status, filter] = useState(''),
     [cat, category] = useState(''),
     [memberFilter, setMemberFilter] = useState(''),
     [q, search] = useState('')
-  const [layout, setLayout] = useState<'inline' | 'split'>('inline')
-  const [onlyNoted, setOnlyNoted] = useState(false)
-  const [rubyMode, setRubyMode] = useState<RubyMode>('kana')
+  const [layout, setLayout] = useState<'inline' | 'split'>(initialPrefs.layout)
+  const [onlyNoted, setOnlyNoted] = useState(initialPrefs.onlyNoted)
+  const [rubyMode, setRubyMode] = useState<RubyMode>(initialPrefs.rubyMode)
+  const [autoPlayOnClick, setAutoPlayOnClick] = useState(false)
   const [quote, pick] = useState<{ id: string; text: string }>()
+  useEffect(() => {
+    try {
+      localStorage.setItem(REVIEW_PREFS_KEY, JSON.stringify({ layout, rubyMode, onlyNoted }))
+    } catch {
+      // Ignore storage quota or mock errors
+    }
+  }, [layout, rubyMode, onlyNoted])
   const rows = linesOf(song)
   const memberById = useMemo(() => new Map(song.members.map((m) => [m.id, m])), [song.members])
   const myBoundMemberIds = useMemo(() => {
@@ -136,6 +175,8 @@ export default function ReviewView() {
   }, [currentUser, song.groupId])
 
   const canWriteComments = shared || canReview
+  const writeDisabled = shared && shareExpired
+  const writeDisabledTitle = writeDisabled ? '分享链接已失效，无法提交新批注' : undefined
   const canToggleStatus = !shared && canReview
   const canMutateComment = (c: ReviewComment) => {
     if (shared || isMember) return false
@@ -144,7 +185,7 @@ export default function ReviewView() {
     return false
   }
 
-  const comments = song.comments.filter((c) => {
+  const baseComments = song.comments.filter((c) => {
     const line = findLine(song, c.lineId)
     const memberOk =
       !memberFilter ||
@@ -152,7 +193,6 @@ export default function ReviewView() {
         ? !c.targetMemberIds?.length
         : Boolean(c.targetMemberIds?.includes(memberFilter)))
     return (
-      (!status || status === c.status) &&
       (!cat || cat === c.category) &&
       memberOk &&
       [
@@ -169,6 +209,7 @@ export default function ReviewView() {
         .includes(q.toLowerCase())
     )
   })
+  const comments = baseComments.filter((c) => !status || status === c.status)
   const commentsByLine = new Map<string, ReviewComment[]>()
   const unlinkedComments: ReviewComment[] = []
   for (const c of comments) {
@@ -188,7 +229,7 @@ export default function ReviewView() {
     const time = t ?? l?.timestamp
     const el = audio.current
     if (!el?.src) {
-      if (time !== undefined || !l) notify('请先在底部加载 Demo 音频')
+      if (time !== undefined || !l) notify('请先在底部加载伴奏音频')
       return
     }
     if (time !== undefined) {
@@ -374,12 +415,13 @@ export default function ReviewView() {
     )
   }
 
+  const countedComments = baseComments
   const filterControls = (
     <>
       <div className="segment">
         {['', ...cycle].map((k) => (
           <button key={k} className={status === k ? 'chosen' : ''} onClick={() => filter(k)}>
-            {statuses[k] || '全部'} {song.comments.filter((c) => !k || c.status === k).length}
+            {statuses[k] || '全部'} {countedComments.filter((c) => !k || c.status === k).length}
           </button>
         ))}
       </div>
@@ -406,6 +448,7 @@ export default function ReviewView() {
         <Search value={q} change={search} placeholder="搜索批注、歌词或批阅人" />
       </div>
       <CheckBox label="仅看有批注" on={onlyNoted} change={setOnlyNoted} />
+      <CheckBox label="点行自动试听" on={autoPlayOnClick} change={setAutoPlayOnClick} />
     </>
   )
 
@@ -465,7 +508,12 @@ export default function ReviewView() {
           </>
         )}
         {canWriteComments && (
-          <button className="primary" onClick={() => compose({ lineId: 'GLOBAL' })}>
+          <button
+            className="primary"
+            disabled={writeDisabled}
+            title={writeDisabledTitle}
+            onClick={() => compose({ lineId: 'GLOBAL' })}
+          >
             <MessageSquarePlus />
             整曲批注
           </button>
@@ -500,21 +548,39 @@ export default function ReviewView() {
                     <div
                       key={l.id}
                       id={'row-' + l.id}
+                      tabIndex={0}
                       className={
                         'lyricRow reviewRowInline ' +
                         (selected?.id === l.id ? 'selected ' : '') +
                         (playingLine === l.id ? 'playing ' : '') +
                         (lineComments.length ? 'hasInlineNotes' : '')
                       }
-                      onClick={(e) => {
-                        if ((e.target as HTMLElement).closest('button, article')) return
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return
+                        if ((e.target as HTMLElement).closest('button, article, input, textarea, select')) return
+                        e.preventDefault()
                         select(l.id)
+                      }}
+                      onClick={(e) => {
+                        const target = e.target as HTMLElement
+                        if (target.closest('button, article')) return
+                        select(l.id)
+                        if (target.closest('.timeBadge') && l.timestamp !== undefined) {
+                          pick(undefined)
+                          listen(l.id, l.timestamp)
+                          return
+                        }
                         const text = selectedQuote(e.currentTarget)
                         if (text) pick({ id: l.id, text })
                         else {
                           pick(undefined)
-                          if (audio.current?.src && l.timestamp !== undefined) playAt(l.timestamp)
+                          if (autoPlayOnClick && audio.current?.src && l.timestamp !== undefined) playAt(l.timestamp)
                         }
+                      }}
+                      onDoubleClick={(e) => {
+                        if ((e.target as HTMLElement).closest('button, article')) return
+                        select(l.id)
+                        if (l.timestamp !== undefined) listen(l.id, l.timestamp)
                       }}
                     >
                       <div className="inlineLyricPane">
@@ -523,7 +589,8 @@ export default function ReviewView() {
                         {canWriteComments && (
                           <button
                             className={'inlineAddBtn ' + (quote?.id === l.id ? 'tint' : '')}
-                            title="批注此行或选中文字"
+                            disabled={writeDisabled}
+                            title={writeDisabledTitle || '批注此行或选中文字'}
                             onClick={(e) => {
                               e.stopPropagation()
                               compose({ lineId: l.id, quote: quote?.id === l.id ? quote.text : undefined })
@@ -567,20 +634,38 @@ export default function ReviewView() {
                     <div
                       key={l.id}
                       id={'row-' + l.id}
+                      tabIndex={0}
                       className={
                         'lyricRow ' +
                         (selected?.id === l.id ? 'selected ' : '') +
                         (playingLine === l.id ? 'playing' : '')
                       }
-                      onClick={(e) => {
-                        if ((e.target as HTMLElement).closest('button')) return
+                      onKeyDown={(e) => {
+                        if (e.key !== 'Enter') return
+                        if ((e.target as HTMLElement).closest('button, article, input, textarea, select')) return
+                        e.preventDefault()
                         select(l.id)
+                      }}
+                      onClick={(e) => {
+                        const target = e.target as HTMLElement
+                        if (target.closest('button')) return
+                        select(l.id)
+                        if (target.closest('.timeBadge') && l.timestamp !== undefined) {
+                          pick(undefined)
+                          listen(l.id, l.timestamp)
+                          return
+                        }
                         const text = selectedQuote(e.currentTarget)
                         if (text) pick({ id: l.id, text })
                         else {
                           pick(undefined)
-                          if (audio.current?.src && l.timestamp !== undefined) playAt(l.timestamp)
+                          if (autoPlayOnClick && audio.current?.src && l.timestamp !== undefined) playAt(l.timestamp)
                         }
+                      }}
+                      onDoubleClick={(e) => {
+                        if ((e.target as HTMLElement).closest('button')) return
+                        select(l.id)
+                        if (l.timestamp !== undefined) listen(l.id, l.timestamp)
                       }}
                     >
                       <LineMeta line={l} />
@@ -588,7 +673,8 @@ export default function ReviewView() {
                       {canWriteComments && (
                         <button
                           className={quote?.id === l.id ? 'tint' : ''}
-                          title="批注此行或选中文字"
+                          disabled={writeDisabled}
+                          title={writeDisabledTitle || '批注此行或选中文字'}
                           onClick={() =>
                             compose({ lineId: l.id, quote: quote?.id === l.id ? quote.text : undefined })
                           }
@@ -596,7 +682,7 @@ export default function ReviewView() {
                           <MessageSquarePlus />
                           {quote?.id === l.id
                             ? '引用'
-                            : song.comments.filter((c) => c.lineId === l.id).length || ''}
+                            : commentsByLine.get(l.id)?.length || ''}
                         </button>
                       )}
                     </div>

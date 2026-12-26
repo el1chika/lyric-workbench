@@ -4,7 +4,6 @@ import {
   CloudCheck,
   CloudOff,
   Link2,
-  Download,
   Mic2,
   NotebookPen,
   FileText,
@@ -16,6 +15,8 @@ import {
   KeyRound,
   Users,
   LogOut,
+  RefreshCw,
+  HelpCircle,
 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { copyText, Modal, useStudio } from './ui'
@@ -48,6 +49,7 @@ export default function TopBar({
   collapse,
   status,
   flush,
+  openShortcuts,
 }: {
   mode: WorkspaceMode
   setMode: (m: WorkspaceMode) => void
@@ -56,6 +58,7 @@ export default function TopBar({
   collapse: (v: boolean) => void
   status: string
   flush: () => Promise<boolean>
+  openShortcuts?: () => void
 }) {
   const {
     song,
@@ -89,6 +92,8 @@ export default function TopBar({
   const [message, setMessage] = useState('')
   const [userMenuOpen, setUserMenuOpen] = useState(false)
   const userMenuRef = useRef<HTMLDivElement>(null)
+  const userBtnRef = useRef<HTMLButtonElement>(null)
+  const userMenuPanelRef = useRef<HTMLDivElement>(null)
   const shareReqRef = useRef(0)
   const songIdRef = useRef(song.id)
   useLayoutEffect(() => {
@@ -105,17 +110,54 @@ export default function TopBar({
   }, [song.id])
   useEffect(() => {
     if (!userMenuOpen) return
+    const items = () => {
+      const panel = userMenuPanelRef.current
+      if (!panel || typeof panel.querySelectorAll !== 'function') return []
+      return Array.from(panel.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'))
+    }
+    items()[0]?.focus?.()
     const onDown = (e: MouseEvent) => {
-      if (!userMenuRef.current?.contains(e.target as Node)) setUserMenuOpen(false)
+      if (!userMenuRef.current?.contains?.(e.target as Node)) setUserMenuOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setUserMenuOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setUserMenuOpen(false)
+        userBtnRef.current?.focus?.()
+        return
+      }
+      if (e.key === 'Tab') {
+        setUserMenuOpen(false)
+        return
+      }
+      if (!userMenuPanelRef.current?.contains?.(document.activeElement)) return
+      const list = items()
+      if (!list.length) return
+      const idx = list.indexOf(document.activeElement as HTMLButtonElement)
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        e.stopPropagation()
+        list[(idx + 1) % list.length]?.focus?.()
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        e.stopPropagation()
+        list[(idx - 1 + list.length) % list.length]?.focus?.()
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        e.stopPropagation()
+        list[0]?.focus?.()
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        e.stopPropagation()
+        list[list.length - 1]?.focus?.()
+      }
     }
     window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     return () => {
       window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
     }
   }, [userMenuOpen])
 
@@ -130,6 +172,12 @@ export default function TopBar({
     ? `${activeVersion.name}${activeVersion.id === rawSong.activeAssignVersionId ? '（默认）' : ''}`
     : '默认版本'
   const audioCount = rawSong.audioTracks?.length || 0
+  const saveIsError = status.includes('失败') || status.includes('错误') || status.includes('冲突')
+  const saveIsSaving = status.includes('正在保存') || status.includes('保存中')
+  const saveIsWarn =
+    !saveIsError &&
+    (saveIsSaving || status.includes('仅本地') || status.includes('重试') || status.includes('不可用'))
+  const saveClass = 'save' + (saveIsError ? ' save-error' : saveIsWarn ? ' save-warn' : '')
 
   async function share(action: 'status' | 'create' | 'copy' | 'regenerate' | 'revoke') {
     if (busy || !canEditFull) return
@@ -223,7 +271,11 @@ export default function TopBar({
       )}
       <div className="identityGroup">
         {canEditFull ? (
-          <button className="identity" onClick={() => open({ type: 'meta' })}>
+          <button
+            className="identity"
+            aria-label={`编辑歌曲信息：${song.title}`}
+            onClick={() => open({ type: 'meta' })}
+          >
             <strong>{song.title}</strong>
             <span>
               {metaLine} <ChevronDown />
@@ -261,7 +313,12 @@ export default function TopBar({
       </div>
       <nav>
         {tabs.map(([key, label, Icon]) => (
-          <button className={mode === key ? 'current' : ''} key={key} onClick={() => setMode(key)}>
+          <button
+            className={mode === key ? 'current' : ''}
+            aria-current={mode === key ? 'page' : undefined}
+            key={key}
+            onClick={() => setMode(key)}
+          >
             <Icon />
             {label}
           </button>
@@ -269,47 +326,73 @@ export default function TopBar({
       </nav>
       <div className="flex tools">
         {canViewAssignHistory && (
-          <button type="button" title="歌割历史" className="border" onClick={openAssignHistory}>
+          <button type="button" title="歌割历史" aria-label="歌割历史" className="border" onClick={openAssignHistory}>
             <History />
             <span>歌割历史</span>
           </button>
         )}
         {canEditAssignOnly && !!memberDraft?.dirtyCount && (
-          <button type="button" className="save" title="保存分词草稿" aria-label="保存分词草稿"
-            disabled={memberDraft.saving} onClick={() => void requestMemberDraftSave()}>
-            {memberDraft.savedAt ? <CloudCheck /> : <CloudOff />}
+          <button
+            type="button"
+            className="save save-warn"
+            title="保存分词草稿"
+            aria-label={memberDraft.saving ? '正在保存分词' : `保存分词草稿（${memberDraft.dirtyCount} 处未提交）`}
+            disabled={memberDraft.saving}
+            onClick={() => void requestMemberDraftSave()}
+          >
+            {memberDraft.saving ? <RefreshCw className="spin" /> : memberDraft.savedAt ? <CloudCheck /> : <CloudOff />}
             <span>{memberDraft.saving ? '正在保存分词…' : `草稿 · ${memberDraft.dirtyCount} 处未提交`}</span>
           </button>
         )}
         {canEditFull && (
-          <button title={status} className="save" onClick={() => void flush()}>
-            {status.includes('重试') ? <CloudOff /> : <CloudCheck />}
+          <button title={status} aria-label={status} className={saveClass} onClick={() => void flush()}>
+            {saveIsSaving ? <RefreshCw className="spin" /> : saveIsError || saveIsWarn ? <CloudOff /> : <CloudCheck />}
             <span>{status}</span>
           </button>
         )}
-        {canManageAudio && (
-          <button title="管理服务器音轨 Demo" className="border" onClick={openAudioTracks}>
+        {canManageAudio && mode !== 'sheet' && (
+          <button
+            title="管理服务器音轨 Demo"
+            aria-label={audioCount > 0 ? `管理服务器音轨 Demo（${audioCount} 条）` : '管理服务器音轨 Demo'}
+            className="border"
+            onClick={openAudioTracks}
+          >
             <AudioLines />
             <span>音轨{audioCount > 0 ? ` (${audioCount})` : ''}</span>
           </button>
         )}
         {canEditFull && (
-          <button title="管理分享链接" className="border" disabled={busy} onClick={() => share('status')}>
+          <button
+            title="管理分享链接"
+            aria-label="管理分享链接"
+            className="border"
+            disabled={busy}
+            onClick={() => share('status')}
+          >
             <Link2 />
             <span>分享</span>
           </button>
         )}
-        <button title="导出" className="primary" onClick={() => setMode('sheet')}>
-          <Download />
-          <span>导出</span>
-        </button>
+        {openShortcuts && (
+          <button
+            type="button"
+            className="border shortcutsBtn"
+            title="快捷键一览 (?)"
+            aria-label="快捷键一览 (?)"
+            onClick={openShortcuts}
+          >
+            <HelpCircle />
+          </button>
+        )}
         {authMode === 'users' && currentUser && (
           <div className="userMenuWrap" ref={userMenuRef}>
             <button
+              ref={userBtnRef}
               type="button"
               className="border userBadgeBtn"
               aria-expanded={userMenuOpen}
               aria-haspopup="menu"
+              aria-label={`账号菜单：${currentUser.displayName}（${ROLE_LABELS[currentUser.role]}）`}
               title={`${currentUser.displayName}（${ROLE_LABELS[currentUser.role]}）`}
               onClick={() => setUserMenuOpen((v) => !v)}
             >
@@ -319,7 +402,7 @@ export default function TopBar({
               {canEditAssignOnly && <span className="permChip">可分词</span>}
             </button>
             {userMenuOpen && (
-              <div className="userMenu" role="menu">
+              <div className="userMenu" role="menu" ref={userMenuPanelRef}>
                 <div className="userMenuHead">
                   <strong>{currentUser.displayName}</strong>
                   <small>@{currentUser.username}</small>
@@ -328,6 +411,7 @@ export default function TopBar({
                   <button
                     type="button"
                     role="menuitem"
+                    tabIndex={-1}
                     onClick={() => {
                       setUserMenuOpen(false)
                       openUsers()
@@ -340,6 +424,7 @@ export default function TopBar({
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   onClick={() => {
                     setUserMenuOpen(false)
                     openPassword()
@@ -351,6 +436,7 @@ export default function TopBar({
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="danger"
                   disabled={loggingOut}
                   onClick={() => {

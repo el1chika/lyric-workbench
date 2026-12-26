@@ -26,6 +26,15 @@ import type {
 
 export type CommentDraft = { lineId: string; quote?: string; edit?: ReviewComment }
 export type LoopRange = { start: number; end: number; label?: string; key?: string }
+export type ToastTone = 'info' | 'success' | 'error'
+export type ToastAction = { label: string; onClick: () => void }
+export type ToastOptions = { tone?: ToastTone; action?: ToastAction; duration?: number }
+export type ToastState = { id: number; message: string; tone: ToastTone; action?: ToastAction }
+export interface ConfirmChoice {
+  label: string
+  value: string
+  variant?: 'primary' | 'danger' | 'border'
+}
 export interface Workspace {
   db: WorkbenchDB
   song: Song
@@ -35,6 +44,8 @@ export interface Workspace {
   selected?: LyricLine
   previousLine?: LyricLine
   nextLine?: LyricLine
+  boothStamping: boolean
+  canStampNow: boolean
   stamp: (target?: LyricLine, restamp?: boolean) => void
   stamped: { id: string; seq: number }
   select: (id: string) => void
@@ -45,7 +56,7 @@ export interface Workspace {
   setLoopRange: (start: number, end: number, label?: string, key?: string) => boolean
   clearLoop: () => void
   playingLine?: string
-  notify: (message: string) => void
+  notify: (message: string, options?: ToastOptions) => void
   compose: (draft: CommentDraft) => void
   change: (fn: (song: Song, db: WorkbenchDB) => void, group?: string) => void
   paintSong: (fn: (song: Song) => void, group: string) => void
@@ -126,9 +137,10 @@ export function LineMeta({
   showTime?: boolean
   stamping?: boolean
 }) {
-  const { selected, playingLine, mode, stamped, select, playAt } = useStudio()
+  const { selected, playingLine, mode, shared, stamped, select, playAt } = useStudio()
   const time = line.timestamp === undefined ? '' : formatLrcTime(line.timestamp).slice(1, -1)
   const isStamped = stamped.id === line.id
+  const clickableTime = mode === 'edit' || mode === 'review' || shared
   return (
     <div className="lineNo">
       <span className="lineCode">{line.code}</span>
@@ -137,8 +149,9 @@ export function LineMeta({
           key={isStamped ? 's-' + stamped.seq : 'idle'}
           className={isStamped ? 'timeBadge stamped' : 'timeBadge'}
         >
-          {mode === 'edit' ? (
+          {clickableTime ? (
             <button
+              type="button"
               title="从此处播放"
               onClick={(e) => {
                 e.stopPropagation()
@@ -166,6 +179,152 @@ export function LineMeta({
   )
 }
 const ModalBusyContext = createContext<((delta: number) => void) | null>(null)
+const ModalCloseContext = createContext<(() => void) | null>(null)
+export function ConfirmDialog({
+  title,
+  message,
+  details,
+  choices,
+  onResolve,
+  closeValue = 'cancel',
+}: {
+  title: string
+  message: string
+  details?: string[]
+  choices: ConfirmChoice[]
+  onResolve: (value: string) => void
+  closeValue?: string
+}) {
+  const { signingOut } = useStudio()
+  const ref = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const d = ref.current
+    if (!d) return
+    try {
+      if (!d.open) d.showModal?.()
+    } catch {
+      // Ignore in test DOM environments without showModal
+    }
+    return () => {
+      try {
+        if (d.open) d.close?.()
+      } catch {
+        // Ignore in test DOM environments
+      }
+    }
+  }, [])
+  return (
+    <dialog
+      ref={ref}
+      className="compact confirmDialog"
+      aria-label={title}
+      inert={signingOut}
+      onCancel={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!signingOut) onResolve(closeValue)
+      }}
+    >
+      <div>
+        <header>
+          <h2>{title}</h2>
+          <button type="button" title="关闭" aria-label="关闭" onClick={() => onResolve(closeValue)}>
+            <X />
+          </button>
+        </header>
+        <div className="confirmBody">
+          <p>{message}</p>
+          {details && details.length > 0 && (
+            <ul className="confirmDetails">
+              {details.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <footer className="confirmFooter">
+          {choices.map((choice) => (
+            <button
+              key={choice.value}
+              type="button"
+              className={
+                choice.variant === 'primary'
+                  ? 'primary'
+                  : choice.variant === 'danger'
+                    ? 'dangerBtn'
+                    : 'border'
+              }
+              onClick={() => onResolve(choice.value)}
+            >
+              {choice.label}
+            </button>
+          ))}
+        </footer>
+      </div>
+    </dialog>
+  )
+}
+export function ToastBar({
+  toast,
+  onDismiss,
+}: {
+  toast: ToastState | null
+  onDismiss: (id: number) => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const el = ref.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null
+    if (!el || !toast) return
+    try {
+      if (typeof el.showPopover === 'function') {
+        if (el.matches?.(':popover-open')) el.hidePopover?.()
+        el.showPopover()
+      }
+    } catch {
+      // Fallback to fixed CSS positioning when Popover API is unavailable
+    }
+    return () => {
+      try {
+        if (typeof el.hidePopover === 'function' && el.matches?.(':popover-open')) {
+          el.hidePopover()
+        }
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }, [toast?.id])
+  if (!toast) return null
+  const isError = toast.tone === 'error'
+  return (
+    <div
+      ref={ref}
+      {...({ popover: 'manual' } as Record<string, string>)}
+      className={`toast toast-${toast.tone}${toast.action ? ' toast-interactive' : ''}`}
+      role={isError ? 'alert' : 'status'}
+      aria-live={isError ? 'assertive' : 'polite'}
+    >
+      <span className="toastText">{toast.message}</span>
+      {toast.action && (
+        <button
+          type="button"
+          className="toastAction"
+          onClick={() => {
+            const action = toast.action
+            onDismiss(toast.id)
+            action?.onClick()
+          }}
+        >
+          {toast.action.label}
+        </button>
+      )}
+      {isError && (
+        <button type="button" className="toastClose" aria-label="关闭提示" onClick={() => onDismiss(toast.id)}>
+          <X size={14} />
+        </button>
+      )}
+    </div>
+  )
+}
 export function Modal({
   title,
   children,
@@ -173,6 +332,8 @@ export function Modal({
   wide = false,
   compact = false,
   busy = false,
+  dirty = false,
+  confirmCloseMessage = '当前有未保存的修改，关闭后将丢失。确定要放弃修改并关闭吗？',
 }: {
   title: string
   children: ReactNode
@@ -180,22 +341,37 @@ export function Modal({
   wide?: boolean
   compact?: boolean
   busy?: boolean
+  dirty?: boolean
+  confirmCloseMessage?: string
 }) {
   // A dialog opened with showModal() does not inherit inert from its ancestors.
   const { signingOut } = useStudio()
   const ref = useRef<HTMLDialogElement>(null)
   const busyCountRef = useRef(0)
   const [busyCount, setBusyCount] = useState(0)
+  const [confirmingClose, setConfirmingClose] = useState(false)
   const busyPropRef = useRef(busy)
+  const dirtyRef = useRef(dirty)
   useLayoutEffect(() => {
     busyPropRef.current = busy
   }, [busy])
+  useLayoutEffect(() => {
+    dirtyRef.current = dirty
+  }, [dirty])
   const adjustBusy = useCallback((delta: number) => {
     busyCountRef.current = Math.max(0, busyCountRef.current + delta)
     setBusyCount(busyCountRef.current)
   }, [])
   const isBusy = busy || busyCount > 0
   const checkBusy = () => busyPropRef.current || busyCountRef.current > 0
+  const requestClose = useCallback(() => {
+    if (signingOut || checkBusy()) return
+    if (dirtyRef.current) {
+      setConfirmingClose(true)
+      return
+    }
+    close()
+  }, [close, signingOut])
   useEffect(() => {
     const d = ref.current!
     d.showModal()
@@ -203,26 +379,44 @@ export function Modal({
   }, [])
   return (
     <ModalBusyContext.Provider value={adjustBusy}>
-      <dialog
-        ref={ref}
-        className={wide ? 'wide' : compact ? 'compact' : ''}
-        aria-label={title}
-        inert={signingOut}
-        onCancel={(e) => {
-          e.preventDefault()
-          if (!signingOut && !checkBusy()) close()
-        }}
-      >
-        <div>
-          <header>
-            <h2>{title}</h2>
-            <button title="关闭" disabled={isBusy} onClick={() => !checkBusy() && close()}>
-              <X />
-            </button>
-          </header>
-          {children}
-        </div>
-      </dialog>
+      <ModalCloseContext.Provider value={requestClose}>
+        <dialog
+          ref={ref}
+          className={wide ? 'wide' : compact ? 'compact' : ''}
+          aria-label={title}
+          inert={signingOut}
+          onCancel={(e) => {
+            if (e.target !== e.currentTarget) return
+            e.preventDefault()
+            requestClose()
+          }}
+        >
+          <div>
+            <header>
+              <h2>{title}</h2>
+              <button type="button" title="关闭" aria-label="关闭" disabled={isBusy} onClick={requestClose}>
+                <X />
+              </button>
+            </header>
+            {children}
+          </div>
+          {confirmingClose && (
+            <ConfirmDialog
+              title="放弃未保存的修改？"
+              message={confirmCloseMessage}
+              choices={[
+                { label: '继续编辑', value: 'stay', variant: 'border' },
+                { label: '放弃并关闭', value: 'discard', variant: 'danger' },
+              ]}
+              closeValue="stay"
+              onResolve={(value) => {
+                setConfirmingClose(false)
+                if (value === 'discard') close()
+              }}
+            />
+          )}
+        </dialog>
+      </ModalCloseContext.Provider>
     </ModalBusyContext.Provider>
   )
 }
@@ -278,6 +472,7 @@ export function Actions({
   disabled?: boolean
 }) {
   const adjustModalBusy = useContext(ModalBusyContext)
+  const requestModalClose = useContext(ModalCloseContext)
   const mounted = useRef(true)
   const reportedBusy = useRef(false)
   const [busy, setBusy] = useState(false)
@@ -300,10 +495,11 @@ export function Actions({
         </p>
       )}
       <footer>
-        <button className="border" disabled={busy} onClick={close}>
+        <button type="button" className="border" disabled={busy} onClick={() => (requestModalClose ? requestModalClose() : close())}>
           取消
         </button>
         <button
+          type="button"
           className="primary"
           disabled={disabled || busy}
           onClick={async () => {

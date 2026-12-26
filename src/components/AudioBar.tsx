@@ -17,12 +17,17 @@ import { formatTime } from '../lib/kana'
 import { linesOf } from '../lib/song'
 import { songAudioUrl } from '../lib/api'
 
-export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) {
-  const { audio, song, rawSong, shared, mode, selected, nextLine, stamp, notify, canEditLight,
+export default function AudioBar({
+  onLine,
+  collapsed = false,
+}: {
+  onLine: (id?: string) => void
+  collapsed?: boolean
+}) {
+  const { audio, song, rawSong, shared, selected, nextLine, stamp, notify, canStampNow,
     loopRange, setLoopRange, clearLoop: clearRange } = useStudio()
   const serverTracks = shared ? [] : rawSong.audioTracks || []
   const defaultTrack = serverTracks.find((t) => t.isDefault) || serverTracks[0]
-  const canShortcutStamp = canEditLight && (mode === 'edit' || mode === 'booth')
   const picker = useRef<HTMLInputElement>(null)
   const [selectedTrackId, setSelectedTrackId] = useState<string>(() => defaultTrack?.id || '')
   const [localBlobUrl, setLocalBlobUrl] = useState('')
@@ -45,6 +50,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
   const b = loopRange?.end
   const [playing, setPlaying] = useState(false)
   const loopTargetRef = useRef<number | null>(null)
+  const hasSeekedRef = useRef(false)
   const loop = a !== undefined && b !== undefined
 
   // Keep selectedTrackId valid if server tracks are added/deleted.
@@ -74,7 +80,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
   const lines = linesOf(song)
     .filter((l) => l.timestamp !== undefined)
     .sort((a, b) => a.timestamp! - b.timestamp!)
-  const current = playing && src ? lines.filter((l) => l.timestamp! <= time).at(-1)?.id : undefined
+  const current = (playing || hasSeekedRef.current) && src ? lines.filter((l) => l.timestamp! <= time).at(-1)?.id : undefined
   useEffect(() => {
     onLine(current)
   }, [current, onLine])
@@ -106,6 +112,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
     clearRange()
   }
   function resetTransport() {
+    hasSeekedRef.current = false
     setPlaying(false)
     setTime(0)
     setDuration(0)
@@ -118,12 +125,14 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
     if (fromLoop) {
       loopTargetRef.current = target
     } else {
+      hasSeekedRef.current = true
       loopTargetRef.current = null
       if (loop && (target < a || target >= b)) {
         clearLoop()
       }
     }
     el.currentTime = target
+    setTime(target)
   }
   function toggle() {
     const el = audio.current!
@@ -164,8 +173,13 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
     return () => clearInterval(timer)
   }, [playing, a, b, audio, loop])
   const pct = (s: number) => (duration ? (s / duration) * 100 : 0) + '%'
+  const loopReadoutText = loop && loopRange
+    ? loopRange.label || `${formatTime(loopRange.start)}–${formatTime(loopRange.end)}`
+    : a !== undefined
+      ? `A ${formatTime(a)} → 待设 B`
+      : ''
   return (
-    <footer className="player">
+    <footer className="player" hidden={collapsed}>
       <audio
         src={src || undefined}
         ref={audio}
@@ -193,6 +207,10 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
         onSeeked={(e) => {
           if (loopTargetRef.current !== null && Math.abs(e.currentTarget.currentTime - loopTargetRef.current) <= 0.1) {
             loopTargetRef.current = null
+          }
+          if (src) {
+            hasSeekedRef.current = true
+            setTime(e.currentTarget.currentTime)
           }
         }}
         onDurationChange={(e) => {
@@ -248,11 +266,12 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
       )}
       <button
         className="load border"
-        title={localName || '选择本机音频临时试听，不会上传'}
+        aria-label="加载本机伴奏音频"
+        title={localName || '选择本机伴奏音频临时试听，不会上传'}
         onClick={() => picker.current?.click()}
       >
         <FileAudio2 />
-        <span>{localBlobUrl ? localName : serverTracks.length > 0 ? '本机音频' : '加载 Demo'}</span>
+        <span>{localBlobUrl ? localName : serverTracks.length > 0 ? '本机音频' : '加载伴奏'}</span>
       </button>
       <div className="transport flex">
         <button title="后退 5 秒 (←)" disabled={!src} onClick={() => seek(time - 5)}>
@@ -272,7 +291,10 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
       </div>
       <div className="progress flex">
         <span className="time">{formatTime(time)}</span>
-        <div className="track">
+        <div
+          className="track"
+          title={src ? '拖动或点击跳转播放进度（竖线为歌词/批注时间点）' : '请先加载伴奏音频'}
+        >
           <div style={{ width: pct(time) }} />
           {duration > 0 &&
             [...lines, ...song.comments].map(
@@ -282,6 +304,11 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
                   <i
                     key={x.id}
                     className={'body' in x ? 'noteTick' : ''}
+                    title={
+                      'body' in x
+                        ? `批注时间点 · ${formatTime(x.timestamp)}`
+                        : `歌词时间点 · ${x.code} ${formatTime(x.timestamp)}`
+                    }
                     style={{ left: pct(x.timestamp) }}
                   />
                 )
@@ -290,6 +317,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
           <input
             type="range"
             aria-label="播放进度"
+            aria-valuetext={formatTime(time)}
             min={0}
             max={duration || 1}
             step={0.01}
@@ -380,16 +408,21 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
           <X size={14} />
         </button>
       </div>
-      {!shared && canEditLight && (
+      {loopReadoutText && (
+        <span className="loopReadout" title={loopReadoutText} aria-live="polite">
+          {loopReadoutText}
+        </span>
+      )}
+      {canStampNow && (
         <button
           className="tint stamp"
           disabled={!selected || !duration}
-          aria-keyshortcuts={canShortcutStamp ? 'T' : undefined}
+          aria-keyshortcuts="T"
           title={
             '打点当前行 ' +
             (selected?.code || '') +
             (nextLine ? '，自动前进到 ' + nextLine.code : '') +
-            (canShortcutStamp ? ' (T)' : '')
+            ' (T)'
           }
           onClick={() => stamp()}
         >

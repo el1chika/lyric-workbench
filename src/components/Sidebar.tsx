@@ -1,4 +1,4 @@
-import { useEffect, useState, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent } from 'react'
 import {
   PanelLeftClose,
   Plus,
@@ -16,9 +16,26 @@ import {
   ArrowUpDown,
   Check,
 } from 'lucide-react'
-import { useStudio, Search } from './ui'
+import { useStudio, Search, editable } from './ui'
 import type { OpenDialog } from './Modals'
 import { linesOf, sortSongs, textOf, type SongSortMode } from '../lib/song'
+import type { Song } from '../types'
+
+function lyricHitSnippet(song: Song, needle: string): string | null {
+  if (!needle || song.title.toLowerCase().includes(needle)) return null
+  for (const line of linesOf(song)) {
+    const raw = textOf(line).trim()
+    if (!raw) continue
+    const idx = raw.toLowerCase().indexOf(needle)
+    if (idx < 0) continue
+    if (raw.length <= 24) return raw
+    if (idx <= 16) return raw.slice(0, 24) + '…'
+    const start = Math.max(0, idx - 8)
+    const end = Math.min(raw.length, start + 24)
+    return '…' + raw.slice(start, end) + (end < raw.length ? '…' : '')
+  }
+  return null
+}
 
 const SORT_KEY = 'lyric_workbench_sort_mode_v1'
 
@@ -62,6 +79,7 @@ export default function Sidebar({
   const [dragGroupId, setDragGroupId] = useState<string | null>(null)
   const [dragSong, setDragSong] = useState<{ groupId: string; songId: string } | null>(null)
   const [overKey, setOverKey] = useState<string | null>(null)
+  const searchWrapRef = useRef<HTMLDivElement>(null)
 
   const needle = q.trim().toLowerCase()
   const allowCustomReorder = sortMode === 'custom' && !needle
@@ -71,6 +89,22 @@ export default function Sidebar({
   )
   const showReorderToggle = allowCustomReorder && (canReorderAnyGroup || canReorderAnySong)
   const isReordering = showReorderToggle && reordering
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (editable(e.target) || document.querySelector('dialog[open]')) return
+      const isSlash = e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey
+      const isCmdK = (e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k'
+      if (!isSlash && !isCmdK) return
+      const input = searchWrapRef.current?.querySelector('input')
+      if (!input) return
+      e.preventDefault()
+      input.focus()
+      input.select()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   useEffect(() => {
     if (!showReorderToggle && reordering) {
@@ -196,7 +230,18 @@ export default function Sidebar({
             新建 / 导入歌曲
           </button>
         )}
-        <div className="search">
+        <div
+          className="search"
+          ref={searchWrapRef}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              search('')
+              ;(e.target as HTMLElement).blur()
+            }
+          }}
+        >
           <SearchIcon />
           <Search
             value={q}
@@ -204,7 +249,7 @@ export default function Sidebar({
               search(val)
               if (val.trim()) setReordering(false)
             }}
-            placeholder="搜索歌曲或歌词"
+            placeholder="搜索歌曲或歌词 (/)"
           />
         </div>
         <div className="sortBar">
@@ -292,6 +337,7 @@ export default function Sidebar({
                   <button
                     className="groupName"
                     title={g.name}
+                    aria-expanded={!hidden}
                     onClick={() => setFold(hidden ? fold.filter((f) => f !== g.id) : [...fold, g.id])}
                   >
                     <ChevronDown className={hidden ? 'fold' : ''} />
@@ -341,7 +387,9 @@ export default function Sidebar({
                   )}
                 </header>
                 {!hidden &&
-                  list.map((s, sIdx) => (
+                  list.map((s, sIdx) => {
+                    const hitSnippet = lyricHitSnippet(s, needle)
+                    return (
                     <div
                       className={
                         'songItem flex ' +
@@ -385,9 +433,34 @@ export default function Sidebar({
                           <GripVertical size={12} />
                         </span>
                       )}
-                      <button className="songSelectBtn" title={s.title} onClick={() => choose(s.id)}>
+                      <button
+                        className="songSelectBtn"
+                        title={s.title}
+                        aria-current={s.id === song.id ? 'page' : undefined}
+                        onClick={() => choose(s.id)}
+                      >
                         <Music2 />
-                        <span>{s.title}</span>
+                        {hitSnippet ? (
+                          <span style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1, textAlign: 'left' }}>
+                            <span>{s.title}</span>
+                            <small
+                              className="searchHit"
+                              style={{
+                                display: 'block',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                                fontSize: 11,
+                                fontWeight: 450,
+                                color: 'var(--muted)',
+                              }}
+                            >
+                              命中：{hitSnippet}
+                            </small>
+                          </span>
+                        ) : (
+                          <span>{s.title}</span>
+                        )}
                       </button>
                       {isReordering ? (
                         canSortSongs && (
@@ -431,7 +504,7 @@ export default function Sidebar({
                         )
                       )}
                     </div>
-                  ))}
+                  )})}
               </section>
             )
           })}

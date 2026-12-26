@@ -4,6 +4,7 @@ import { Printer, Image, Code2, Download, Copy, FileText } from 'lucide-react'
 import { CheckBox, copyText, useStudio } from './ui'
 import RubyLine, { DisplayControls, defaults } from './RubyLine'
 import { linesOf } from '../lib/song'
+import { contrastTextColor, memberShortTag } from '../lib/assign'
 import {
   COMMENT_CAT_LABELS,
   COMMENT_STATUS_LABELS,
@@ -23,9 +24,18 @@ function toDisplay(section: LyricSection, key?: string, continued = false): Disp
   return { ...section, chunkKey: key || section.id, continued }
 }
 
-function buildA3Columns(sections: LyricSection[]): DisplaySection[][] {
+function buildA3Columns(sections: LyricSection[], columnMode: 'auto' | 'manual' = 'auto'): DisplaySection[][] {
   const cols: DisplaySection[][] = [[], [], []]
   if (!sections.length) return cols
+  if (columnMode === 'manual') {
+    let maxCol = 1
+    sections.forEach((s) => {
+      const col = s.column === 1 || s.column === 2 || s.column === 3 ? s.column : 1
+      if (col > maxCol) maxCol = col
+      cols[col - 1].push(toDisplay(s))
+    })
+    return cols.slice(0, maxCol)
+  }
   const explicitCols = new Set(
     sections
       .filter((s) => s.column === 1 || s.column === 2 || s.column === 3)
@@ -132,27 +142,33 @@ export default function SheetExportView() {
         )?.name
       : undefined
   const [o, set] = useState({ ...defaults, cn: false }),
-    [legend, showLegend] = useState(false),
-    [comments, showComments] = useState(false)
+    [legend, showLegend] = useState(true),
+    [comments, showComments] = useState(false),
+    [bwMode, setBwMode] = useState(false),
+    [columnMode, setColumnMode] = useState<'auto' | 'manual'>('auto')
   const [a4, portrait] = useState(false),
     [scale, resize] = useState(160),
     [fit, measure] = useState(100),
     [overflowing, setOverflowing] = useState(false),
     [portraitScale, setPortraitScale] = useState(100),
     [paperHeight, setHeight] = useState(0),
-    [zoom, preview] = useState(0.6),
+    [fitZoom, setFitZoom] = useState(0.6),
+    [zoomMode, setZoomMode] = useState<'fit' | 'manual'>('fit'),
+    [manualZoom, setManualZoom] = useState(1),
     [busy, loading] = useState(false)
+  const zoom = zoomMode === 'fit' ? fitZoom : manualZoom
   const paper = useRef<HTMLDivElement>(null),
     stage = useRef<HTMLDivElement>(null)
   const width = a4 ? 210 : 420
-  const cols: DisplaySection[][] = a4 ? [song.sections.map((s) => toDisplay(s))] : buildA3Columns(song.sections)
+  const effectiveOptions = bwMode ? { ...o, colors: true, tags: true } : o
+  const cols: DisplaySection[][] = a4 ? [song.sections.map((s) => toDisplay(s))] : buildA3Columns(song.sections, columnMode)
   const lines = linesOf(song)
   const side = legend || comments
   useLayoutEffect(() => {
     const host = stage.current!
     const observer = new ResizeObserver(() => {
       const pad = host.clientWidth < 500 ? 28 : 40
-      preview(Math.max(0.12, Math.min(1, (host.clientWidth - pad) / ((width * 96) / 25.4))))
+      setFitZoom(Math.max(0.12, Math.min(1, (host.clientWidth - pad) / ((width * 96) / 25.4))))
     })
     observer.observe(host)
     const sheet = paper.current!
@@ -206,7 +222,7 @@ export default function SheetExportView() {
     return () => {
       alive = false
     }
-  }, [song, o, legend, comments, a4, scale, portraitScale])
+  }, [song, o, bwMode, columnMode, legend, comments, a4, scale, portraitScale])
   function confirmIfOverflowing() {
     if (!a4 && overflowing) {
       return window.confirm(
@@ -236,12 +252,53 @@ export default function SheetExportView() {
         {a4 ? '@page { size: A4 portrait; margin: 10mm; }' : '@page { size: A3 landscape; margin: 0; }'}
       </style>
       <div className="stage scroll" ref={stage}>
+        <div className="exportZoomBar" role="group" aria-label="预览缩放">
+          <button
+            type="button"
+            className={zoomMode === 'fit' ? 'chosen' : ''}
+            onClick={() => setZoomMode('fit')}
+          >
+            适应宽度
+          </button>
+          <button
+            type="button"
+            className={zoomMode === 'manual' && Math.abs(manualZoom - 1) < 0.01 ? 'chosen' : ''}
+            onClick={() => {
+              setZoomMode('manual')
+              setManualZoom(1)
+            }}
+          >
+            100%
+          </button>
+          <button
+            type="button"
+            className={zoomMode === 'manual' && Math.abs(manualZoom - 1.35) < 0.01 ? 'chosen' : ''}
+            onClick={() => {
+              setZoomMode('manual')
+              setManualZoom(1.35)
+            }}
+          >
+            135%
+          </button>
+          <input
+            type="range"
+            aria-label="预览缩放比例"
+            min={Math.min(25, Math.max(15, Math.round(fitZoom * 100)))}
+            max={180}
+            value={Math.round(zoom * 100)}
+            onChange={(e) => {
+              setZoomMode('manual')
+              setManualZoom(+e.target.value / 100)
+            }}
+          />
+          <span className="zoomReadout">{Math.round(zoom * 100)}%</span>
+        </div>
         <div
           className="paperFrame"
           style={{ width: width * zoom + 'mm', height: a4 ? paperHeight * zoom + 'px' : 297 * zoom + 'mm' }}
         >
           <div className="paperScale" style={{ transform: 'scale(' + zoom + ')' }}>
-            <div ref={paper} className={'sheetPaper ' + (a4 ? 'a4' : 'a3')}>
+            <div ref={paper} className={'sheetPaper ' + (a4 ? 'a4' : 'a3') + (bwMode ? ' bwPrint' : '')}>
               <header>
                 <h1>
                   {song.title}
@@ -274,7 +331,7 @@ export default function SheetExportView() {
                             <RubyLine
                               line={l}
                               members={song.members}
-                              options={o}
+                              options={effectiveOptions}
                               language={song.language}
                               badges={
                                 comments &&
@@ -312,7 +369,8 @@ export default function SheetExportView() {
                     {legend && (
                       <div className="legend">
                         {song.members.map((m) => (
-                          <span key={m.id} style={{ background: m.color }}>
+                          <span key={m.id} style={{ background: m.color, color: contrastTextColor(m.color) }}>
+                            <em className="legendTag" aria-hidden="true">{memberShortTag(m, song.members)}</em>
                             {m.name}
                           </span>
                         ))}
@@ -327,19 +385,54 @@ export default function SheetExportView() {
       </div>
       <aside className="exportPanel scroll">
         <h2>导出中心</h2>
-        <div className="segment flex">
-          <button className={!a4 ? 'on' : ''} onClick={() => portrait(false)}>
+        <div className="segment flex" role="radiogroup" aria-label="纸张与版式">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={!a4}
+            className={!a4 ? 'on' : ''}
+            onClick={() => portrait(false)}
+          >
             A3 横向单页
           </button>
-          <button className={a4 ? 'on' : ''} onClick={() => portrait(true)}>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={a4}
+            className={a4 ? 'on' : ''}
+            onClick={() => portrait(true)}
+          >
             A4 纵向
           </button>
         </div>
         <div className="toggles">
           <DisplayControls options={o} set={set} language={song.language} />
+          <CheckBox label="黑白打印友好" on={bwMode} change={setBwMode} />
           <CheckBox label="批注清单" on={comments} change={showComments} />
           <CheckBox label="成员图例" on={legend} change={showLegend} />
         </div>
+        {!a4 && (
+          <div className="segment flex" role="radiogroup" aria-label="A3 分栏模式">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={columnMode === 'auto'}
+              className={columnMode === 'auto' ? 'on' : ''}
+              onClick={() => setColumnMode('auto')}
+            >
+              自动平衡
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={columnMode === 'manual'}
+              className={columnMode === 'manual' ? 'on' : ''}
+              onClick={() => setColumnMode('manual')}
+            >
+              按显式栏位
+            </button>
+          </div>
+        )}
         <label>
           {a4
             ? 'A4 纵向 · 自动分页 · ' + portraitScale + '%'
@@ -357,26 +450,31 @@ export default function SheetExportView() {
             内容较多，A3 单页已缩至最小可读字号（{MIN_FIT}% ≈ 5.7pt）仍可能超出并被裁切，建议切换 A4 纵向或减少显示项。
           </p>
         )}
-        <h3>导出格式</h3>
-        <button
-          className="primary"
-          onClick={() => {
-            if (confirmIfOverflowing()) window.print()
-          }}
-        >
-          <Printer />
-          打印 / 导出 PDF
-        </button>
-        <button className="border" disabled={busy} onClick={png}>
-          <Image />
-          {busy ? '生成中…' : '导出 PNG 图片'}
-        </button>
-        {!isReadOnlyMember && (
-          <>
+        <div className="exportGroup">
+          <h3>打印与图片</h3>
+          <button
+            className="primary"
+            onClick={() => {
+              if (confirmIfOverflowing()) window.print()
+            }}
+          >
+            <Printer />
+            打印 / 导出 PDF
+          </button>
+          <button className="border" disabled={busy} onClick={png}>
+            <Image />
+            {busy ? '生成中…' : '导出 PNG 图片'}
+          </button>
+          {!isReadOnlyMember && (
             <button className="border" onClick={() => exportStandaloneHtml(song, paper.current!, a4)}>
               <Code2 />
               {a4 ? '导出离线 HTML' : '导出单页离线 HTML'}
             </button>
+          )}
+        </div>
+        {!isReadOnlyMember && (
+          <div className="exportGroup">
+            <h3>文本与工程</h3>
             <button onClick={() => exportLrc(song)}>
               <Download />
               导出 LRC 歌词
@@ -395,7 +493,7 @@ export default function SheetExportView() {
               <Copy />
               复制批阅 Markdown
             </button>
-          </>
+          </div>
         )}
       </aside>
     </div>

@@ -259,6 +259,27 @@ test('a filtered practice session cannot accidentally stamp hidden rows with the
   assert.equal(ui.studio.selected.id, 'L2')
 })
 
+test('booth normal mode blocks T stamping and hides AudioBar stamp button until stamping mode is enabled', t => {
+  const song = fixture(), ui = mount(t, song)
+  const stamp = () => act(() => window.dispatchEvent(Object.assign(new Event('keydown'), { key: 't', code: 'KeyT' })))
+  const stampBtn = () => Array.from(ui.host.getElementsByTagName('button')).find(b =>
+    b.getAttribute('class')?.includes('stamp'))
+  ui.studio.audio.current.currentTime = 3
+  assert.equal(ui.studio.canStampNow, false)
+  assert.equal(stampBtn(), undefined)
+  stamp()
+  assert.equal(song.sections[0].lines[0].timestamp, 0)
+  ui.click('打点模式')
+  assert.equal(ui.studio.canStampNow, true)
+  assert.ok(stampBtn())
+  stamp()
+  assert.equal(song.sections[0].lines[0].timestamp, 3)
+  assert.equal(ui.studio.selected.id, 'L2')
+  ui.click('打点模式')
+  assert.equal(ui.studio.canStampNow, false)
+  assert.equal(stampBtn(), undefined)
+})
+
 test('focus rendering distinguishes uniform/mixed tokens and counts only matching open comments', t => {
   const song = fixture()
   song.comments = [{}, { targetMemberIds: ['a'] }, { targetMemberIds: ['b'] }, { status: 'resolved' }, { assignVersionId: 'other' }]

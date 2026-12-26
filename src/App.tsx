@@ -1,12 +1,23 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { exportFullBackup } from './lib/export'
-import { Studio, editable, useWindowKey, type CommentDraft, type LoopRange } from './components/ui'
+import {
+  ConfirmDialog,
+  Modal,
+  Studio,
+  ToastBar,
+  editable,
+  useWindowKey,
+  type CommentDraft,
+  type LoopRange,
+  type ToastOptions,
+  type ToastState,
+} from './components/ui'
 import { loopProblem } from './lib/practice'
 import Sidebar from './components/Sidebar'
 import TopBar from './components/TopBar'
 import AudioBar from './components/AudioBar'
 import EditorView from './components/EditorView'
-import ReviewView from './components/ReviewView'
+import ReviewView, { ShareExpiredContext } from './components/ReviewView'
 import ShareView from './components/ShareView'
 import BoothView from './components/BoothView'
 import SheetExportView from './components/SheetExportView'
@@ -15,7 +26,7 @@ import { share, useLibrary } from './lib/useLibrary'
 import { findLine, linesOf } from './lib/song'
 import { formatLrcTime } from './lib/kana'
 import type { LyricLine, Song, WorkspaceMode } from './types'
-import { Music2, Plus, PanelLeftOpen, AlertTriangle, LogOut, KeyRound, Users } from 'lucide-react'
+import { Music2, Plus, PanelLeftOpen, AlertTriangle, LogOut, KeyRound, Users, Headphones } from 'lucide-react'
 
 const empty: Song = {
   id: '',
@@ -119,6 +130,8 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   const [mode, setMode] = useState<WorkspaceMode>(shared || lib.isReadOnlyMember ? 'review' : 'edit')
   const [collapsed, collapse] = useState(() => window.innerWidth <= 1050)
   const [copyId, setCopyId] = useState('')
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [sheetAudioOpen, setSheetAudioOpen] = useState(false)
   const dialogSeq = useRef(0)
   const [dialog, setDialog] = useState<{ id: number; state: DialogState }>()
   function open(state: DialogState) {
@@ -127,9 +140,19 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   function closeDialog(id: number) {
     setDialog((cur) => (cur?.id === id ? undefined : cur))
   }
-  const [message, setMessage] = useState('')
+  const [toast, setToast] = useState<ToastState | null>(null)
+  const toastSeq = useRef(0)
   const timeout = useRef<number>(undefined)
   const stampTimer = useRef<number>(undefined)
+  const reviewerStampPendingRef = useRef<Set<string>>(new Set())
+  const latestLinesRef = useRef<LyricLine[]>([])
+  type MemberDraftConflict = {
+    message: string
+    serverSong?: Song
+    serverRev?: number
+    target: string
+  }
+  const [draftConflict, setDraftConflict] = useState<MemberDraftConflict | null>(null)
   // A recovered server snapshot can change endpoint without opening Settings.
   const [credential, setCredential] = useState({ endpoint: '', key: '' })
   const apiKey = credential.endpoint === db.settings.llm.endpoint ? credential.key : ''
@@ -141,11 +164,22 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   const audio = useRef<HTMLAudioElement>(null)
   const [loopRange, updateLoop] = useState<LoopRange | null>(null)
   const [boothFiltered, setBoothFiltered] = useState(false)
+  const [boothStamping, setBoothStamping] = useState(false)
+  useLayoutEffect(() => {
+    if (mode !== 'booth') setBoothStamping(false)
+    if (mode !== 'sheet') setSheetAudioOpen(false)
+  }, [mode])
+  const canStampNow =
+    !shared &&
+    lib.canEditLight &&
+    !lib.isPreviewVersion &&
+    (mode === 'edit' || (mode === 'booth' && boothStamping && !boothFiltered))
   useLayoutEffect(() => {
     updateLoop(null)
     onLine(undefined)
   }, [song.id])
   const lines = linesOf(song)
+  latestLinesRef.current = lines
   const index = Math.max(0, lines.findIndex((l) => l.id === selectedId))
   const selected = lines[index]
   const previousLine = lines[index - 1]
@@ -156,8 +190,21 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   const workspaceTargetRef = useRef(workspaceTarget)
   useLayoutEffect(() => {
     workspaceTargetRef.current = workspaceTarget
+    setDraftConflict((cur) => (cur && cur.target === workspaceTarget ? cur : null))
+    setToast((cur) => (cur?.action ? null : cur))
     return () => { workspaceTargetRef.current = '' }
   }, [workspaceTarget])
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 1050px)')
+    const onChange = (e: MediaQueryListEvent) => collapse(e.matches)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange)
+      return () => mq.removeEventListener('change', onChange)
+    }
+    mq.addListener?.(onChange)
+    return () => mq.removeListener?.(onChange)
+  }, [])
 
   useLayoutEffect(() => {
     document.title = !lib.login && ready && song.title ? song.title + ' · 歌词工作台' : '歌词工作台 · Lyric Workbench'
@@ -169,11 +216,17 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
     },
     []
   )
-  function notify(text: string) {
+  const notify = useCallback((text: string, options?: ToastOptions) => {
     clearTimeout(timeout.current)
-    setMessage(text)
-    timeout.current = window.setTimeout(() => setMessage(''), 3200)
-  }
+    const tone = options?.tone ?? 'info'
+    const action = options?.action
+    const duration = options?.duration ?? (action ? 6000 : tone === 'error' ? 5500 : 3200)
+    const id = ++toastSeq.current
+    setToast({ id, message: text, tone, action })
+    timeout.current = window.setTimeout(() => {
+      setToast((cur) => (cur?.id === id ? null : cur))
+    }, duration)
+  }, [])
   function choose(id: string) {
     lib.choose(id)
     select('')
@@ -187,7 +240,7 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   }
   function setLoopRange(start: number, end: number, label?: string, key?: string) {
     const el = audio.current
-    const problem = !el?.src ? '请先加载 Demo 音频'
+    const problem = !el?.src ? '请先加载伴奏音频'
       : !Number.isFinite(el.duration) || el.duration <= 0 ? '请等待音频时长加载完成'
       : loopProblem(start, end, el.duration)
     if (problem) {
@@ -201,7 +254,7 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   function playAt(sec: number) {
     if (!Number.isFinite(sec) || sec < 0) return notify('时间码无效')
     const el = audio.current
-    if (!el?.src) return notify('请先加载 Demo 音频')
+    if (!el?.src) return notify('请先加载伴奏音频')
     if (Number.isFinite(el.duration) && el.duration > 0 && sec > el.duration) {
       return notify('时间码超出当前音频时长')
     }
@@ -216,16 +269,91 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   }
   function stamp(target: LyricLine | undefined = selected, restamp = false) {
     if (shared || !lib.canEditLight || !target) return
-    if (mode === 'booth' && boothFiltered) return notify('请先开启打点模式，显示全部歌词后再打点')
+    if (lib.isPreviewVersion) {
+      notify('预览歌割版本下不能打点，请先切回默认版本', { tone: 'error' })
+      return
+    }
+    if (mode === 'booth' && !boothStamping) {
+      notify('请先开启「打点模式」后再打点')
+      return
+    }
+    if (mode === 'booth' && boothFiltered) {
+      notify('请先开启打点模式，显示全部歌词后再打点')
+      return
+    }
+    if (mode !== 'edit' && mode !== 'booth') return
     const player = audio.current
-    if (!player?.src || !player.readyState) return notify('请先加载 Demo 音频')
+    if (!player?.src || !player.readyState) return notify('请先加载伴奏音频')
     const time = player.currentTime
+    const next = lines[lines.indexOf(target) + 1]
     if (lib.isReviewer) {
+      const targetSongId = rawSong.id
+      const targetId = target.id
+      const targetCode = target.code
+      const pendingKey = `${targetSongId}:${targetId}`
+      if (reviewerStampPendingRef.current.has(pendingKey)) {
+        notify(`${targetCode} 打点正在保存，请稍候`)
+        return
+      }
+      const prevTime = target.timestamp
+      const savedWorkspace = workspaceTarget
+      const label = restamp
+        ? '已重打 ' + targetCode + ' · ' + formatLrcTime(time).slice(1, -1)
+        : !next
+          ? targetCode + ' 已打点 · 已到最后一行'
+          : '已打点 ' + targetCode + ' · ' + formatLrcTime(time).slice(1, -1)
+      reviewerStampPendingRef.current.add(pendingKey)
       void lib
-        .patchReviewerEditsAction(rawSong.id, {
-          lineTimestamps: [{ lineId: target.id, timestamp: time }],
+        .patchReviewerEditsAction(targetSongId, {
+          lineTimestamps: [{ lineId: targetId, timestamp: time }],
         })
-        .catch((err) => notify((err as Error).message || '打点保存失败'))
+        .then(() => {
+          if (workspaceTargetRef.current !== savedWorkspace) return
+          notify(label, {
+            tone: 'success',
+            action: {
+              label: '撤销',
+              onClick: () => {
+                if (workspaceTargetRef.current !== savedWorkspace) return
+                if (reviewerStampPendingRef.current.has(pendingKey)) {
+                  notify(`${targetCode} 打点正在保存，请稍候`)
+                  return
+                }
+                const currentLine = latestLinesRef.current.find((l) => l.id === targetId)
+                if (!currentLine || currentLine.timestamp !== time) {
+                  notify(`${targetCode} 已有更新的时间码，未执行撤销`, { tone: 'error' })
+                  return
+                }
+                reviewerStampPendingRef.current.add(pendingKey)
+                void lib
+                  .patchReviewerEditsAction(targetSongId, {
+                    lineTimestamps: [{ lineId: targetId, timestamp: prevTime ?? null }],
+                  })
+                  .then(() => {
+                    if (workspaceTargetRef.current === savedWorkspace) {
+                      notify('已撤销 ' + targetCode + ' 的打点')
+                    }
+                  })
+                  .catch((err) => {
+                    if (workspaceTargetRef.current === savedWorkspace) {
+                      notify((err as Error).message || '撤销打点失败', { tone: 'error' })
+                    }
+                  })
+                  .finally(() => {
+                    reviewerStampPendingRef.current.delete(pendingKey)
+                  })
+              },
+            },
+          })
+        })
+        .catch((err) => {
+          if (workspaceTargetRef.current === savedWorkspace) {
+            notify((err as Error).message || '打点保存失败', { tone: 'error' })
+          }
+        })
+        .finally(() => {
+          reviewerStampPendingRef.current.delete(pendingKey)
+        })
     } else {
       change((draft) => {
         const line = findLine(draft, target.id)
@@ -238,14 +366,13 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
       setStamped((s) => ({ ...s, id: '' }))
     }, 1350)
     if (restamp) {
-      notify('已重打 ' + target.code + ' · ' + formatLrcTime(time).slice(1, -1))
+      if (!lib.isReviewer) notify('已重打 ' + target.code + ' · ' + formatLrcTime(time).slice(1, -1))
       return
     }
-    const next = lines[lines.indexOf(target) + 1]
     if (next) jump(next.id)
     else {
       select(target.id)
-      notify(target.code + ' 已打点 · 已到最后一行')
+      if (!lib.isReviewer) notify(target.code + ' 已打点 · 已到最后一行')
     }
   }
   function compose(draft: CommentDraft) {
@@ -259,29 +386,52 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   }
   async function requestMemberDraftSave() {
     if (!lib.memberDraft?.dirtyCount || lib.memberDraft.saving) return
+    const target = workspaceTarget
     try {
-      let result = await lib.saveMemberDraftAction()
-      if (workspaceTargetRef.current !== workspaceTarget) return
+      const result = await lib.saveMemberDraftAction()
+      if (workspaceTargetRef.current !== target) return
       if ('conflict' in result) {
-        const { message, serverSong, serverRev } = result
-        if (window.confirm(`${message}\n\n用本地草稿覆盖服务器上的此歌割版本？已移除的词元和成员不会恢复。`)) {
-          if (serverSong) lib.applySongFromServer(serverSong, serverRev)
-          result = await lib.saveMemberDraftAction(true)
-          if (workspaceTargetRef.current !== workspaceTarget) return
-          if ('conflict' in result) return notify('歌割仍有冲突，本地草稿已保留')
-        } else {
-          if (serverSong && window.confirm('放弃本地草稿并查看服务器最新版本？选择取消可保留草稿。')) {
-            lib.discardMemberDraftAction()
-            lib.applySongFromServer(serverSong, serverRev)
-            return notify('已放弃草稿并载入服务器版本')
-          }
-          return notify('未覆盖服务器版本，本地草稿已保留')
+        setDraftConflict({
+          message: result.message,
+          serverSong: result.serverSong,
+          serverRev: result.serverRev,
+          target,
+        })
+        return
+      }
+      if (result.ok) notify(`已保存分词 · ${result.changedCount} 处修改`, { tone: 'success' })
+    } catch (err) {
+      if (workspaceTargetRef.current === target) notify((err as Error).message || '保存分词失败', { tone: 'error' })
+    }
+  }
+  async function resolveDraftConflict(choice: string) {
+    const conflict = draftConflict
+    setDraftConflict(null)
+    if (!conflict || workspaceTargetRef.current !== conflict.target) return
+    if (choice === 'discard') {
+      lib.discardMemberDraftAction()
+      if (conflict.serverSong) lib.applySongFromServer(conflict.serverSong, conflict.serverRev)
+      notify('已放弃草稿并载入服务器版本')
+      return
+    }
+    if (choice === 'overwrite') {
+      try {
+        if (conflict.serverSong) lib.applySongFromServer(conflict.serverSong, conflict.serverRev)
+        const result = await lib.saveMemberDraftAction(true)
+        if (workspaceTargetRef.current !== conflict.target) return
+        if ('conflict' in result) {
+          notify('歌割仍有冲突，本地草稿已保留', { tone: 'error' })
+          return
+        }
+        if (result.ok) notify(`已保存分词 · ${result.changedCount} 处修改`, { tone: 'success' })
+      } catch (err) {
+        if (workspaceTargetRef.current === conflict.target) {
+          notify((err as Error).message || '保存分词失败', { tone: 'error' })
         }
       }
-      if (result.ok) notify(`已保存分词 · ${result.changedCount} 处修改`)
-    } catch (err) {
-      if (workspaceTargetRef.current === workspaceTarget) notify((err as Error).message || '保存分词失败')
+      return
     }
+    notify('未覆盖服务器版本，本地草稿已保留')
   }
   useWindowKey((e) => {
     if (!ready || lib.login || lib.signingOut || lib.conflict || shared || document.querySelector('dialog[open]')) return
@@ -293,6 +443,19 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
       return
     }
     if (editable(e.target)) return
+    if (
+      !e.repeat &&
+      !e.isComposing &&
+      !e.defaultPrevented &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      e.key === '?'
+    ) {
+      e.preventDefault()
+      setShortcutsOpen(true)
+      return
+    }
     if (shortcut && ['z', 'y', 's'].includes(key)) {
       if (key === 's') {
         e.preventDefault()
@@ -305,14 +468,14 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
         undo(e.shiftKey || key === 'y')
       }
     }
-    if ((mode === 'edit' || mode === 'booth') && selected && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
+    const inMenu = e.target instanceof Element && !!e.target.closest?.('[role="menu"], .userMenuWrap')
+    if (!e.defaultPrevented && !inMenu && (mode === 'edit' || mode === 'booth' || mode === 'review') && selected && ['ArrowUp', 'ArrowDown'].includes(e.key)) {
       e.preventDefault()
       const next = lines[lines.indexOf(selected) + (e.key === 'ArrowUp' ? -1 : 1)]
       if (next) jump(next.id)
     }
     if (
-      lib.canEditLight &&
-      (mode === 'booth' || mode === 'edit') &&
+      canStampNow &&
       !e.repeat &&
       !e.isComposing &&
       !e.defaultPrevented &&
@@ -427,6 +590,8 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
     selected,
     previousLine,
     nextLine,
+    boothStamping,
+    canStampNow,
     stamp,
     stamped,
     select,
@@ -498,7 +663,7 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
     applyAudioTracks: lib.applyAudioTracks,
     applyGroupLlmStatus: lib.applyGroupLlmStatus,
   }
-  return (
+  const tree = (
     <Studio.Provider value={context}>
       <div className={'app ' + mode + (shared ? ' shared' : '')} inert={lib.signingOut}>
         {shared && lib.shareExpired && (
@@ -534,12 +699,31 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
                   {...{ mode, setMode, open, collapsed, collapse }}
                   status={lib.status}
                   flush={lib.flush}
+                  openShortcuts={() => setShortcutsOpen(true)}
                 />
+                {!shared && song.id && lib.isPreviewVersion && mode !== 'edit' && (
+                  <div className="previewBanner" role="status">
+                    <span>
+                      正在预览非默认歌割版本：
+                      <strong>
+                        {rawSong.assignVersions?.find((v) => v.id === lib.viewAssignVersionId)?.name || '非默认版本'}
+                      </strong>
+                      （只读）
+                    </span>
+                    <button
+                      type="button"
+                      className="border"
+                      onClick={() => lib.setViewAssignVersionId(undefined)}
+                    >
+                      切回默认版本
+                    </button>
+                  </div>
+                )}
                 <div className="view" key={song.id}>
                   {mode === 'edit' ? (
                     <EditorView open={open} />
                   ) : mode === 'booth' ? (
-                    <BoothView onFilterChange={setBoothFiltered} />
+                    <BoothView onFilterChange={setBoothFiltered} onStampingChange={setBoothStamping} />
                   ) : mode === 'review' ? (
                     <ReviewView />
                   ) : (
@@ -598,7 +782,60 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
             )}
           </main>
         </div>
-        {song.id && <AudioBar key={song.id} onLine={onLine} />}
+        {song.id && (
+          <AudioBar
+            key={song.id}
+            onLine={onLine}
+            collapsed={mode === 'sheet' && !sheetAudioOpen}
+          />
+        )}
+        {song.id && mode === 'sheet' && (
+          <button
+            type="button"
+            className={'sheetAudioToggle border' + (sheetAudioOpen ? ' open' : '')}
+            aria-expanded={sheetAudioOpen}
+            aria-label={sheetAudioOpen ? '收起播放器' : '展开播放器'}
+            onClick={() => setSheetAudioOpen((v) => !v)}
+          >
+            <Headphones size={15} />
+            <span>{sheetAudioOpen ? '收起播放器' : '展开播放器'}</span>
+          </button>
+        )}
+        {shortcutsOpen && (
+          <Modal title="快捷键一览" compact close={() => setShortcutsOpen(false)}>
+            <div className="shortcutsModal">
+              <section className="shortcutGroup">
+                <h3>播放与打点</h3>
+                <div className="shortcutRow"><span>播放 / 暂停</span><span className="shortcutKeys"><kbd>Space</kbd></span></div>
+                <div className="shortcutRow"><span>后退 / 前进 5 秒</span><span className="shortcutKeys"><kbd>←</kbd><kbd>→</kbd></span></div>
+                <div className="shortcutRow"><span>上一行 / 下一行</span><span className="shortcutKeys"><kbd>↑</kbd><kbd>↓</kbd></span></div>
+                <div className="shortcutRow"><span>打点当前行并跳转</span><span className="shortcutKeys"><kbd>T</kbd></span></div>
+                <div className="shortcutRow"><span>重打上一行时间码</span><span className="shortcutKeys"><kbd>Shift</kbd>+<kbd>T</kbd></span></div>
+              </section>
+              <section className="shortcutGroup">
+                <h3>编辑与歌割</h3>
+                <div className="shortcutRow"><span>撤销</span><span className="shortcutKeys"><kbd>Ctrl</kbd>+<kbd>Z</kbd></span></div>
+                <div className="shortcutRow"><span>重做</span><span className="shortcutKeys"><kbd>Ctrl</kbd>+<kbd>Y</kbd> / <kbd>Shift</kbd>+<kbd>Z</kbd></span></div>
+                <div className="shortcutRow"><span>保存 / 提交分词草稿</span><span className="shortcutKeys"><kbd>Ctrl</kbd>+<kbd>S</kbd></span></div>
+                <div className="shortcutRow"><span>范围连续涂色 / 擦除</span><span className="shortcutKeys"><kbd>Shift</kbd>+点击</span></div>
+                <div className="shortcutRow"><span>切回编辑 / 退出打点</span><span className="shortcutKeys"><kbd>Esc</kbd></span></div>
+              </section>
+              <section className="shortcutGroup">
+                <h3>词语校对</h3>
+                <div className="shortcutRow"><span>打开词语校对弹窗</span><span className="shortcutKeys"><kbd>Enter</kbd> / <kbd>Space</kbd></span></div>
+                <div className="shortcutRow"><span>保存当前词并跳到下一词</span><span className="shortcutKeys"><kbd>Ctrl</kbd>+<kbd>Enter</kbd></span></div>
+                <div className="shortcutRow"><span>账号菜单内移动</span><span className="shortcutKeys"><kbd>↑</kbd><kbd>↓</kbd><kbd>Home</kbd><kbd>End</kbd></span></div>
+              </section>
+              <section className="shortcutGroup">
+                <h3>搜索与帮助</h3>
+                <div className="shortcutRow"><span>打开快捷键一览</span><span className="shortcutKeys"><kbd>?</kbd></span></div>
+                <div className="shortcutRow"><span>关闭弹窗或菜单</span><span className="shortcutKeys"><kbd>Esc</kbd></span></div>
+                <div className="shortcutRow"><span>搜索歌名或歌词</span><span className="shortcutKeys">左侧搜索框</span></div>
+              </section>
+              <small className="shortcutsHint">macOS 下 Ctrl 键对应 ⌘ Command</small>
+            </div>
+          </Modal>
+        )}
         {dialog && (
           <WorkbenchModals
             key={dialog.id}
@@ -610,12 +847,35 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
             shareExpired={lib.shareExpired}
           />
         )}
-        {message && (
-          <div className="toast" role="status">
-            {message}
-          </div>
+        {draftConflict && (
+          <ConfirmDialog
+            title="歌割版本存在冲突"
+            message={`${draftConflict.message} 请选择如何处理本地分词草稿：`}
+            details={['覆盖服务器后，已移除的词元和成员不会恢复。']}
+            choices={[
+              { label: '放弃本地草稿', value: 'discard', variant: 'danger' },
+              { label: '保留本地草稿', value: 'keep', variant: 'border' },
+              { label: '覆盖服务器', value: 'overwrite', variant: 'primary' },
+            ]}
+            closeValue="keep"
+            onResolve={(value) => void resolveDraftConflict(value)}
+          />
         )}
+        <ToastBar
+          toast={toast}
+          onDismiss={(id) => {
+            clearTimeout(timeout.current)
+            setToast((cur) => (cur?.id === id ? null : cur))
+          }}
+        />
       </div>
     </Studio.Provider>
+  )
+  // Test harnesses may stub ./components/ReviewView without exporting ShareExpiredContext.
+  const MaybeShareExpiredProvider = (ShareExpiredContext as typeof ShareExpiredContext | undefined)?.Provider
+  return MaybeShareExpiredProvider ? (
+    <MaybeShareExpiredProvider value={Boolean(lib.shareExpired)}>{tree}</MaybeShareExpiredProvider>
+  ) : (
+    tree
   )
 }

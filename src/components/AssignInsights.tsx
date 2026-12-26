@@ -33,16 +33,30 @@ function Stats({ locate }: Locate) {
       )}
       <h3>成员参与量</h3>
       <p>多人和 ALL 按每人全额计入，参与行数去重。</p>
-      {stats.members.map((m, i) => (
-        <div key={m.memberId} className="assignMember">
-          <div>
-            <i aria-hidden="true" style={{ background: song.members[i].color }} />
-            <strong>{song.members[i].name}</strong>
-            <span>{m.lineCount} 行{m.estimatedSeconds !== undefined && ` · 约 ${m.estimatedSeconds.toFixed(1)} 秒`}</span>
-          </div>
-          独唱 {m.soloUnits} · 多人 {m.multiUnits} · ALL {m.allUnits}
-        </div>
-      ))}
+      {(() => {
+        const totals = stats.members.map(m => m.soloUnits + m.multiUnits + m.allUnits)
+        const maxUnits = Math.max(0, ...totals)
+        return stats.members.map((m, i) => {
+          const memberTotal = totals[i]
+          const barWidth = maxUnits > 0 ? (memberTotal / maxUnits) * 100 : 0
+          const share = stats.totalUnits > 0 ? Number(((memberTotal / stats.totalUnits) * 100).toFixed(1)) : 0
+          return (
+            <div key={m.memberId} className="assignMember">
+              <div>
+                <i aria-hidden="true" style={{ background: song.members[i].color }} />
+                <strong>{song.members[i].name}</strong>
+                <span>{m.lineCount} 行 · {share}%{m.estimatedSeconds !== undefined && ` · 约 ${m.estimatedSeconds.toFixed(1)} 秒`}</span>
+              </div>
+              <div className="insightBarTrack" aria-hidden="true">
+                <div className="insightBarFill" style={{ width: `${barWidth}%`, background: song.members[i].color }} />
+              </div>
+              <div className="assignMemberMeta">
+                独唱 {m.soloUnits} · 多人 {m.multiUnits} · ALL {m.allUnits}
+              </div>
+            </div>
+          )
+        })
+      })()}
       <h3>段落分布</h3>
       <p>成员数字依次为独唱 / 多人。点击段落定位到首行。</p>
       {stats.sections.map(({ sectionId, lineId, units, members }, i) => (
@@ -58,18 +72,38 @@ function Stats({ locate }: Locate) {
   )
 }
 
-function Audit({ locate }: Locate) {
+function Audit({ locate, onShowStats }: Locate & { onShowStats: () => void }) {
   const { song } = useStudio()
   const issues = useMemo(() => auditAssignments(song), [song])
+  const lineCodeById = useMemo(
+    () => new Map(song.sections.flatMap(s => s.lines).map(l => [l.id, l.code])),
+    [song]
+  )
   return (
     <div className="assignInsights">
-      <h3>{issues.length ? `共 ${issues.length} 项 · 点击定位` : '未发现歌割问题'}</h3>
-      {issues.map(issue => (
-        <button type="button" className="assignLocate" key={issue.id} onClick={() => locate(issue.lineId)}>
-          <strong><span data-level={issue.severity}>{severity[issue.severity]}</span>{issue.title}</strong>
-          <span>{issue.detail}</span>
-        </button>
-      ))}
+      <h3>{issues.length ? `共 ${issues.length} 项 · 定位或查看统计` : '未发现歌割问题'}</h3>
+      {issues.map(issue => {
+        const isSongLevel = issue.code === 'no-solo' || issue.code === 'imbalance'
+        if (isSongLevel) {
+          return (
+            <div className="assignAuditCard" key={issue.id}>
+              <strong><span data-level={issue.severity}>{severity[issue.severity]}</span>{issue.title}</strong>
+              <span>{issue.detail}</span>
+              <button type="button" className="assignAuditAction" onClick={onShowStats}>
+                查看统计
+              </button>
+            </div>
+          )
+        }
+        const lineCode = lineCodeById.get(issue.lineId)
+        return (
+          <button type="button" className="assignLocate" key={issue.id} onClick={() => locate(issue.lineId)}>
+            <strong><span data-level={issue.severity}>{severity[issue.severity]}</span>{issue.title}</strong>
+            <span>{issue.detail}</span>
+            <span className="assignActionHint">{lineCode ? `定位 ${lineCode}` : '定位'}</span>
+          </button>
+        )
+      })}
     </div>
   )
 }
@@ -110,7 +144,7 @@ export default function AssignInsights({ hide, children }: { hide: () => void; c
         <div key={key} role="tabpanel" tabIndex={0} id={`${id}-panel-${key}`} aria-labelledby={`${id}-${key}`}
           hidden={active !== key}>
           {/* Do not calculate either report while painting with the properties panel open. */}
-          {active === key && (key === 'line' ? children : key === 'stats' ? <Stats locate={locate} /> : <Audit locate={locate} />)}
+          {active === key && (key === 'line' ? children : key === 'stats' ? <Stats locate={locate} /> : <Audit locate={locate} onShowStats={() => setTab('stats')} />)}
         </div>
       ))}
     </aside>

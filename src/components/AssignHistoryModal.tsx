@@ -247,13 +247,17 @@ function HistoryContent({ studio, close }: { studio: ReturnType<typeof useStudio
   const originalVersion = versions.find(({ id }) => id === selected?.assignVersionId)
   const originalVersionDeleted = !!selected && versions.length > 0 && !originalVersion
   const restoreOverride = restoreTarget?.snapshotId === selected?.id ? restoreTarget?.versionId : undefined
-  const compareVersion = originalVersion ?? (originalVersionDeleted
-    ? versions.find(({ id }) => id === restoreOverride)
-      ?? versions.find(({ id }) => id === rawSong.activeAssignVersionId)
-      ?? versions[0]
-    : undefined)
+  const defaultCompareVersion =
+    versions.find(({ id }) => id === rawSong.activeAssignVersionId)
+    ?? originalVersion
+    ?? versions[0]
+  const compareVersion =
+    (restoreOverride ? versions.find(({ id }) => id === restoreOverride) : undefined)
+    ?? defaultCompareVersion
   const restoreTargetVersionId = compareVersion?.id ?? (!versions.length && selected?.assignVersionId === 'default' ? 'default' : undefined)
   const restoreTargetVersionName = compareVersion?.name || selected?.assignVersionName || '默认版本'
+  const targetDiffersFromSnapshot =
+    Boolean(selected && compareVersion && compareVersion.id !== selected.assignVersionId)
   const activeMode = mode === 'current' && !restoreTargetVersionId ? 'snapshot'
     : mode === 'previous' && !previous ? (restoreTargetVersionId ? 'current' : 'snapshot') : mode
   const diff = useMemo(() => {
@@ -369,6 +373,21 @@ function HistoryContent({ studio, close }: { studio: ReturnType<typeof useStudio
           )}
         </div>
         {actionError && <p className="assignHistoryError error" role="alert">{actionError}</p>}
+        {!loading && currentHistory?.status === 'ready' && snapshots.length === 0 ? (
+          <div className="assignHistoryEmptyView" role="status">
+            <strong>{filterVersionId ? '当前筛选的歌割版本还没有历史记录' : '还没有歌割历史记录'}</strong>
+            <p>
+              {canManage
+                ? '每次修改歌割或回滚时会自动留痕，你也可以在上方输入名称点击「保存手动快照」创建基准点。'
+                : '当管理员修改歌割或保存手动快照后，这里会按时间线记录并支持对比。'}
+            </p>
+            {filterVersionId && (
+              <button type="button" className="border" onClick={() => setFilterVersionId('')}>
+                查看全部歌割版本
+              </button>
+            )}
+          </div>
+        ) : (
         <div className="assignHistoryLayout" aria-busy={loading}>
           <section className="assignHistoryTimeline" aria-label="快照列表">
             <div className="assignHistoryListHead"><h3>时间线</h3>{currentHistory?.status === 'ready' && <small>{snapshots.length} 条</small>}</div>
@@ -379,8 +398,7 @@ function HistoryContent({ studio, close }: { studio: ReturnType<typeof useStudio
                     <p className="error" role="alert">{currentHistory.error}</p>
                     <button type="button" className="border" disabled={disabled} onClick={() => void reloadHistory()}>重试</button>
                   </div>
-                ) : snapshots.length === 0 ? <p className="assignHistoryEmpty">{filterVersionId ? '这个歌割版本还没有历史记录。' : '还没有歌割历史记录。'}</p>
-                : snapshots.map((snapshot) => (
+                ) : snapshots.map((snapshot) => (
                   <button
                     type="button"
                     key={snapshot.id}
@@ -425,18 +443,29 @@ function HistoryContent({ studio, close }: { studio: ReturnType<typeof useStudio
                   )}
                 </div>
                 <div className="assignHistoryCompare">
-                  {originalVersionDeleted && (
+                  {versions.length > 0 && (
                     <div className="assignHistoryTarget">
-                      <Field label={canManage ? '对比/恢复目标' : '对比目标'}>
+                      <Field label={canManage ? '回滚目标版本' : '对比目标版本'}>
                         <select
+                          aria-label={canManage ? '回滚目标版本' : '对比目标版本'}
                           value={restoreTargetVersionId}
                           disabled={disabled}
                           onChange={(event) => setRestoreTarget({ snapshotId: selected.id, versionId: event.target.value })}
                         >
-                          {versions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                          {versions.map(({ id, name }) => (
+                            <option key={id} value={id}>
+                              {name}{id === rawSong.activeAssignVersionId ? '（当前默认）' : ''}
+                            </option>
+                          ))}
                         </select>
                       </Field>
-                      <p>原版本「{selected.assignVersionName || '默认版本'}」已删除。{canManage ? '可选择其他版本进行对比或恢复。' : '可选择其他版本进行对比。'}</p>
+                      {originalVersionDeleted ? (
+                        <p>原版本「{selected.assignVersionName || '默认版本'}」已删除。{canManage ? '请确认上方回滚目标版本。' : '请确认上方对比目标版本。'}</p>
+                      ) : targetDiffersFromSnapshot ? (
+                        <p>快照来自「{selected.assignVersionName || '默认版本'}」，当前将{canManage ? '回滚覆写' : '对比'}「{restoreTargetVersionName}」。</p>
+                      ) : (
+                        <p>默认指向当前活动版本，可显式改选其他版本{canManage ? '进行回滚' : '进行对比'}。</p>
+                      )}
                     </div>
                   )}
                   <div className="assignHistoryModes" role="group" aria-label="比较方式">
@@ -475,6 +504,7 @@ function HistoryContent({ studio, close }: { studio: ReturnType<typeof useStudio
             ) : <p className="assignHistoryEmpty">选中一条快照，即可查看当时的歌割分配。</p>}
           </section>
         </div>
+        )}
       </div>
     </Modal>
   )

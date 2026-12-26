@@ -1,5 +1,19 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Moon, Sun, Columns2, Square, Timer, Undo2, Repeat2, MessageSquareText, ChevronUp, ChevronDown } from 'lucide-react'
+import {
+  Moon,
+  Sun,
+  Columns2,
+  Square,
+  Timer,
+  Undo2,
+  Repeat2,
+  MessageSquareText,
+  ChevronUp,
+  ChevronDown,
+  SlidersHorizontal,
+  Maximize2,
+  Minimize2,
+} from 'lucide-react'
 import { linesOf } from '../lib/song'
 import {
   computePrerollStart, cueNext, isPracticeTime, nextMemberLine, practiceRows,
@@ -10,25 +24,147 @@ import './practice.css'
 import { useStudio, CheckBox, LineMeta } from './ui'
 import RubyLine, { defaults, DisplayControls } from './RubyLine'
 
-export default function BoothView({ onFilterChange }: { onFilterChange: (filtered: boolean) => void }) {
-  const { song, playingLine, select, selected, audio, playAt, stamp, previousLine, canEditLight,
-    jump, notify, currentUser, loopRange, setLoopRange, clearLoop, viewAssignVersionId } = useStudio()
-  const [options, set] = useState({ ...defaults, cn: false })
-  const [dark, theme] = useState(false),
-    [dual, layout] = useState(false),
-    [times, show] = useState(true),
-    [scroll, follow] = useState(true),
-    [stamping, setStamping] = useState(false)
-  const [size, scale] = useState(34)
+type DisplayOptions = typeof defaults
 
-  const [focus, setFocus] = useState(() => resolveDefaultFocusMemberId(song, currentUser))
-  const [includeAll, setIncludeAll] = useState(true)
-  const [onlyMine, setOnlyMine] = useState(false)
+const BOOTH_PREFS_KEY = 'lyric-workbench:booth-prefs'
+const BOOTH_FOCUS_PREFIX = 'lyric-workbench:booth-focus:'
+
+type BoothPrefs = {
+  dark: boolean
+  dual: boolean
+  times: boolean
+  scroll: boolean
+  size: number
+  includeAll: boolean
+  onlyMine: boolean
+  options: DisplayOptions
+}
+
+function readBoothPrefs(): BoothPrefs {
+  const fallback: BoothPrefs = {
+    dark: false,
+    dual: false,
+    times: true,
+    scroll: true,
+    size: 34,
+    includeAll: true,
+    onlyMine: false,
+    options: { ...defaults, cn: false },
+  }
+  try {
+    const raw = localStorage.getItem(BOOTH_PREFS_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return fallback
+    const size = typeof parsed.size === 'number' && Number.isFinite(parsed.size)
+      ? Math.min(72, Math.max(18, Math.round(parsed.size)))
+      : fallback.size
+    const opts = parsed.options && typeof parsed.options === 'object' && !Array.isArray(parsed.options)
+      ? (parsed.options as Record<string, unknown>)
+      : {}
+    const safeOptions: DisplayOptions = {
+      rubyMode:
+        opts.rubyMode === 'kana' || opts.rubyMode === 'romaji' || opts.rubyMode === 'off'
+          ? opts.rubyMode
+          : fallback.options.rubyMode,
+      cn: typeof opts.cn === 'boolean' ? opts.cn : fallback.options.cn,
+      colors: typeof opts.colors === 'boolean' ? opts.colors : fallback.options.colors,
+      marks: typeof opts.marks === 'boolean' ? opts.marks : fallback.options.marks,
+      tags: typeof opts.tags === 'boolean' ? opts.tags : fallback.options.tags,
+    }
+    return {
+      dark: typeof parsed.dark === 'boolean' ? parsed.dark : fallback.dark,
+      dual: typeof parsed.dual === 'boolean' ? parsed.dual : fallback.dual,
+      times: typeof parsed.times === 'boolean' ? parsed.times : fallback.times,
+      scroll: typeof parsed.scroll === 'boolean' ? parsed.scroll : fallback.scroll,
+      size,
+      includeAll: typeof parsed.includeAll === 'boolean' ? parsed.includeAll : fallback.includeAll,
+      onlyMine: typeof parsed.onlyMine === 'boolean' ? parsed.onlyMine : fallback.onlyMine,
+      options: safeOptions,
+    }
+  } catch {
+    return fallback
+  }
+}
+
+function readBoothFocus(songId: string): string | null {
+  try {
+    const raw = localStorage.getItem(BOOTH_FOCUS_PREFIX + songId)
+    return typeof raw === 'string' ? raw : null
+  } catch {
+    return null
+  }
+}
+
+export default function BoothView({
+  onFilterChange,
+  onStampingChange,
+}: {
+  onFilterChange: (filtered: boolean) => void
+  onStampingChange?: (stamping: boolean) => void
+}) {
+  const { song, playingLine, select, selected, audio, playAt, stamp, previousLine, canEditLight, isPreviewVersion,
+    jump, notify, currentUser, loopRange, setLoopRange, clearLoop, viewAssignVersionId } = useStudio()
+  const [initialPrefs] = useState(readBoothPrefs)
+  const [options, set] = useState<DisplayOptions>(initialPrefs.options)
+  const [dark, theme] = useState(initialPrefs.dark),
+    [dual, layout] = useState(initialPrefs.dual),
+    [times, show] = useState(initialPrefs.times),
+    [scroll, follow] = useState(initialPrefs.scroll),
+    [stamping, setStamping] = useState(false)
+  const [size, scale] = useState(initialPrefs.size)
+  const [displayOpen, setDisplayOpen] = useState(false)
+  const [focusHud, setFocusHud] = useState(false)
+
+  const [focus, setFocus] = useState(() => {
+    const stored = readBoothFocus(song.id)
+    if (stored !== null && (stored === '' || song.members.some((m) => m.id === stored))) return stored
+    return resolveDefaultFocusMemberId(song, currentUser)
+  })
+  const [includeAll, setIncludeAll] = useState(initialPrefs.includeAll)
+  const [onlyMine, setOnlyMine] = useState(initialPrefs.onlyMine)
   const navAnchorRef = useRef<{ lineId: string; allowedPlaying: Set<string | undefined> } | null>(null)
-  const activeStamping = canEditLight && stamping
+  const activeStamping = canEditLight && !isPreviewVersion && stamping
   const members = sortedPracticeMembers(song, currentUser)
   const focusMemberId = !activeStamping && members.some(m => m.id === focus) ? focus : ''
   const filtering = !!focusMemberId && onlyMine
+  const hudActive = focusHud && !activeStamping
+
+  useEffect(() => {
+    if (activeStamping && focusHud) setFocusHud(false)
+  }, [activeStamping, focusHud])
+
+  useEffect(() => {
+    if (!hudActive) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        e.preventDefault()
+        setFocusHud(false)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [hudActive])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        BOOTH_PREFS_KEY,
+        JSON.stringify({ dark, dual, times, scroll, size, includeAll, onlyMine, options })
+      )
+    } catch {
+      // Ignore storage quota or mock failures
+    }
+  }, [dark, dual, times, scroll, size, includeAll, onlyMine, options])
+
+  function handleFocusChange(next: string) {
+    setFocus(next)
+    try {
+      localStorage.setItem(BOOTH_FOCUS_PREFIX + song.id, next)
+    } catch {
+      // Ignore storage quota or mock failures
+    }
+  }
   useEffect(() => {
     navAnchorRef.current = null
   }, [song.id, focusMemberId, includeAll])
@@ -42,6 +178,10 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
     onFilterChange(filtering)
     return () => onFilterChange(false)
   }, [filtering, onFilterChange])
+  useLayoutEffect(() => {
+    onStampingChange?.(activeStamping)
+    return () => onStampingChange?.(false)
+  }, [activeStamping, onStampingChange])
   const personal = useMemo(() => new Map(
     focusMemberId ? practiceRows(song, focusMemberId, includeAll).map(row => [row.line.id, row]) : []
   ), [song, focusMemberId, includeAll])
@@ -79,6 +219,15 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
     playAt(start)
   }
 
+  function activateCue(line: LyricLine) {
+    navAnchorRef.current = { lineId: line.id, allowedPlaying: new Set([undefined, playingLine, line.id]) }
+    select(line.id)
+    if (!activeStamping && audio.current?.src && line.timestamp !== undefined) {
+      if (loopRange && (line.timestamp < loopRange.start || line.timestamp >= loopRange.end)) clearLoop()
+      playAt(line.timestamp)
+    }
+  }
+
   function loopButton(lines: LyricLine[], label: string, text: string, key: string) {
     if (activeStamping || !lines.length) return null
     const active = loopRange?.key ? loopRange.key === key : loopRange?.label === label
@@ -87,7 +236,7 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
         onClick={() => {
           if (active) return clearLoop()
           const player = audio.current
-          if (!player?.src) return notify('请先加载 Demo 音频')
+          if (!player?.src) return notify('请先加载伴奏音频')
           const bounds = resolvePracticeLoop(song, lines[0].id, lines.at(-1)!.id, player.duration)
           if (typeof bounds === 'string') return notify(bounds)
           setLoopRange(bounds.start, bounds.end, label, key)
@@ -98,8 +247,8 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
   }
 
   useEffect(() => {
-    if (!canEditLight && stamping) setStamping(false)
-  }, [canEditLight, stamping])
+    if ((!canEditLight || isPreviewVersion) && stamping) setStamping(false)
+  }, [canEditLight, isPreviewVersion, stamping])
 
   useEffect(() => {
     document.body.classList.toggle('booth-dark', dark)
@@ -114,11 +263,53 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
 
   return (
     <>
+      {hudActive ? (
+        <div className="boothFocusHud" role="toolbar" aria-label="专注提词控制">
+          <button type="button" className="border" onClick={() => setFocusHud(false)}>
+            <Minimize2 size={15} />
+            退出专注
+          </button>
+          {focusMemberId && (
+            <div className="flex boothFocusNav">
+              <button
+                type="button"
+                className="border"
+                aria-label="上一处我的词"
+                disabled={!personal.size}
+                onClick={() => navigate(-1)}
+              >
+                <ChevronUp size={15} />
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={!personal.size}
+                onClick={() => navigate(1)}
+              >
+                <ChevronDown size={15} />
+                下一处
+              </button>
+            </div>
+          )}
+          <div className="flex scale boothFocusScale">
+            <button type="button" aria-label="减小字号" onClick={() => scale(Math.max(18, size - 2))}>A−</button>
+            <button type="button" aria-label="增大字号" onClick={() => scale(Math.min(72, size + 2))}>A+</button>
+          </div>
+          <button
+            type="button"
+            className="border"
+            aria-label={dark ? '切换浅色主题' : '切换深色主题'}
+            onClick={() => theme(!dark)}
+          >
+            {dark ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+        </div>
+      ) : (
       <div className="boothControls flex wrap">
         {!activeStamping && (
           <div className="practiceControls flex wrap" role="group" aria-label="个人练习">
             <label className="flex">聚焦成员
-              <select value={focusMemberId} onChange={e => setFocus(e.target.value)}>
+              <select value={focusMemberId} onChange={e => handleFocusChange(e.target.value)}>
                 <option value="">全部</option>
                 {members.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
               </select>
@@ -133,61 +324,98 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
             </>}
           </div>
         )}
-        {canEditLight && (
-          <div className="stampControls flex">
-            <button
-              className={activeStamping ? 'primary' : 'border'}
-              aria-pressed={activeStamping}
-              onClick={() => {
-                if (!stamping) clearLoop()
-                setStamping(!stamping)
-              }}
-            >
-              <Timer />
-              打点模式
-            </button>
-            {activeStamping && (
+        <div className="boothQuickActions flex wrap">
+          {canEditLight && (
+            <div className="stampControls flex">
               <button
-                className="border"
-                disabled={!previousLine}
-                onClick={() => stamp(previousLine, true)}
-                title={
-                  previousLine
-                    ? '用当前时间重打 ' + previousLine.code + ' (Shift+T)'
-                    : '用当前时间重打上一行 (Shift+T)'
-                }
-                aria-keyshortcuts="Shift+T"
+                className={activeStamping ? 'primary' : 'border'}
+                aria-pressed={activeStamping}
+                disabled={isPreviewVersion}
+                title={isPreviewVersion ? '预览歌割版本下不能打点，请先切回默认版本' : undefined}
+                onClick={() => {
+                  if (isPreviewVersion) {
+                    notify('预览歌割版本下不能打点，请先切回默认版本', { tone: 'error' })
+                    return
+                  }
+                  if (!stamping) clearLoop()
+                  setStamping(!stamping)
+                }}
               >
-                <Undo2 />
-                {previousLine ? '重打 ' + previousLine.code : '重打上一行'} <kbd>Shift+T</kbd>
+                <Timer />
+                打点模式
               </button>
-            )}
-          </div>
-        )}
-        <DisplayControls options={options} set={set} language={song.language} />
-        <CheckBox label="时间码" on={times} change={show} />
-        {!activeStamping && <CheckBox label="自动滚动" on={scroll} change={follow} />}
-        <button className="border" onClick={() => layout(!dual)}>
-          {dual ? <Square /> : <Columns2 />}
-          {dual ? '单栏' : '双栏'}
-        </button>
-        <div className="flex scale">
-          <button onClick={() => scale(Math.max(18, size - 2))}>A−</button>
-          <input
-            type="range"
-            aria-label="提词字号"
-            min={18}
-            max={72}
-            value={size}
-            onChange={(e) => scale(+e.target.value)}
-          />
-          <button onClick={() => scale(Math.min(72, size + 2))}>A+</button>
+              {activeStamping && (
+                <button
+                  className="border"
+                  disabled={!previousLine}
+                  onClick={() => stamp(previousLine, true)}
+                  title={
+                    previousLine
+                      ? '用当前时间重打 ' + previousLine.code + ' (Shift+T)'
+                      : '用当前时间重打上一行 (Shift+T)'
+                  }
+                  aria-keyshortcuts="Shift+T"
+                >
+                  <Undo2 />
+                  {previousLine ? '重打 ' + previousLine.code : '重打上一行'} <kbd>Shift+T</kbd>
+                </button>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            className={'border boothDisplayToggle' + (displayOpen ? ' tint' : '')}
+            aria-expanded={displayOpen}
+            aria-controls="booth-display-drawer"
+            onClick={() => setDisplayOpen((v) => !v)}
+          >
+            <SlidersHorizontal size={15} />
+            显示设置
+          </button>
+          {!activeStamping && (
+            <button
+              type="button"
+              className="border"
+              aria-pressed={focusHud}
+              aria-label="专注模式"
+              title="收起控制栏，专注提词"
+              onClick={() => setFocusHud(true)}
+            >
+              <Maximize2 size={15} />
+              专注
+            </button>
+          )}
         </div>
-        <button className="border" onClick={() => theme(!dark)}>
-          {dark ? <Sun /> : <Moon />}
-          {dark ? '浅色' : '深色'}
-        </button>
+        <div
+          id="booth-display-drawer"
+          className={'boothDisplayDrawer flex wrap' + (displayOpen ? ' is-open' : '')}
+        >
+          <DisplayControls options={options} set={set} language={song.language} />
+          <CheckBox label="时间码" on={times} change={show} />
+          {!activeStamping && <CheckBox label="自动滚动" on={scroll} change={follow} />}
+          <button className="border" onClick={() => layout(!dual)}>
+            {dual ? <Square /> : <Columns2 />}
+            {dual ? '单栏' : '双栏'}
+          </button>
+          <div className="flex scale">
+            <button onClick={() => scale(Math.max(18, size - 2))}>A−</button>
+            <input
+              type="range"
+              aria-label="提词字号"
+              min={18}
+              max={72}
+              value={size}
+              onChange={(e) => scale(+e.target.value)}
+            />
+            <button onClick={() => scale(Math.min(72, size + 2))}>A+</button>
+          </div>
+          <button className="border" onClick={() => theme(!dark)}>
+            {dark ? <Sun /> : <Moon />}
+            {dark ? '浅色' : '深色'}
+          </button>
+        </div>
       </div>
+      )}
       <div className="practiceCue" role="status" aria-live="polite">
         {upcoming && <><strong>准备进唱 · {upcoming.code}</strong><span>{upcoming.tokens.map(t => t.surface).join('')}</span></>}
       </div>
@@ -226,12 +454,14 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
                   >
                     <div
                       className="cueBody"
-                      onClick={() => {
-                        navAnchorRef.current = { lineId: line.id, allowedPlaying: new Set([undefined, playingLine, line.id]) }
-                        select(line.id)
-                        if (!activeStamping && audio.current?.src && line.timestamp !== undefined) {
-                          if (loopRange && (line.timestamp < loopRange.start || line.timestamp >= loopRange.end)) clearLoop()
-                          playAt(line.timestamp)
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${line.code} 定位并播放`}
+                      onClick={() => activateCue(line)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          activateCue(line)
                         }
                       }}
                     >

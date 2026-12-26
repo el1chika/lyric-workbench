@@ -9,7 +9,7 @@ import {
   RotateCcw,
   Settings2,
 } from 'lucide-react'
-import { Modal, Field, Actions, useStudio } from './ui'
+import { Modal, ConfirmDialog, Field, Actions, useStudio } from './ui'
 import type { SectionKind, SongLanguage } from '../types'
 import { songHtmlLang } from '../lib/language'
 import { kindLabels, linesOf, textOf } from '../lib/song'
@@ -308,22 +308,48 @@ export function StructurePreviewList({
   )
 }
 
+type StructureDraft = {
+  scopeKey: string
+  songId: string
+  baselineUpdatedAt: string
+  lyrics: string
+  translation: string
+  proposal: StructureProposal | null
+}
+type PendingRawEdit =
+  | { kind: 'lyrics'; value: string }
+  | { kind: 'translation'; value: string }
+  | { kind: 'reset' }
+  | { kind: 'strip-sections' }
+
+let cachedStructureDraft: StructureDraft | null = null
+
 export function StructureModal({ close }: { close: () => void }) {
-  const { song, db, apiKey, change, notify, openSettings } = useStudio()
+  const { song, db, apiKey, change, notify, openSettings, authMode, currentUser } = useStudio()
+  const scopeKey = `${authMode}:${currentUser?.id || 'local'}:${song.id}`
   const initial = useMemo(() => serializeSongForStructure(song, true), [song])
-  const [lyrics, setLyrics] = useState(initial.lyrics)
-  const [translation, setTranslation] = useState(initial.translation)
-  const [proposal, setProposal] = useState<StructureProposal | null>(null)
+  const [restoredDraft] = useState<StructureDraft | null>(() =>
+    cachedStructureDraft &&
+    cachedStructureDraft.scopeKey === scopeKey &&
+    cachedStructureDraft.baselineUpdatedAt === song.updatedAt
+      ? cachedStructureDraft
+      : null
+  )
+  const [lyrics, setLyrics] = useState(() => restoredDraft?.lyrics ?? initial.lyrics)
+  const [translation, setTranslation] = useState(() => restoredDraft?.translation ?? initial.translation)
+  const [proposal, setProposal] = useState<StructureProposal | null>(() => restoredDraft?.proposal ?? null)
   const [loading, setLoading] = useState(false)
   const [applying, setApplying] = useState(false)
   const [error, setError] = useState('')
   const [canRetryRules, setCanRetryRules] = useState(false)
-  const [showRaw, setShowRaw] = useState(true)
+  const [showRaw, setShowRaw] = useState(() => !restoredDraft?.proposal)
+  const [pendingRawEdit, setPendingRawEdit] = useState<PendingRawEdit | null>(null)
   const mountedRef = useRef(true)
   const reqSeqRef = useRef(0)
   const reqSnapshotRef = useRef<{ raw: string; cn: string; mode: 'auto' | 'rules' } | null>(null)
   const lyricsRef = useRef(lyrics)
   const translationRef = useRef(translation)
+  const restoredNotifiedRef = useRef(false)
 
   useEffect(() => {
     mountedRef.current = true
@@ -333,10 +359,28 @@ export function StructureModal({ close }: { close: () => void }) {
     }
   }, [])
 
+  useEffect(() => {
+    if (restoredDraft && !restoredNotifiedRef.current) {
+      restoredNotifiedRef.current = true
+      notify('已恢复上次的整理输入与预览草稿')
+    }
+  }, [notify, restoredDraft])
+
   useLayoutEffect(() => {
     lyricsRef.current = lyrics
     translationRef.current = translation
   }, [lyrics, translation])
+
+  function clearDraft() {
+    if (cachedStructureDraft?.scopeKey === scopeKey) {
+      cachedStructureDraft = null
+    }
+  }
+
+  function handleClose() {
+    clearDraft()
+    close()
+  }
 
   function invalidateProposal() {
     reqSeqRef.current += 1
@@ -347,6 +391,42 @@ export function StructureModal({ close }: { close: () => void }) {
     setCanRetryRules(false)
     setShowRaw(true)
   }
+
+  function applyRawEdit(edit: PendingRawEdit) {
+    invalidateProposal()
+    if (edit.kind === 'lyrics') setLyrics(edit.value)
+    else if (edit.kind === 'translation') setTranslation(edit.value)
+    else if (edit.kind === 'reset') {
+      const s = serializeSongForStructure(song, true)
+      setLyrics(s.lyrics)
+      setTranslation(s.translation)
+    } else if (edit.kind === 'strip-sections') {
+      const s = serializeSongForStructure(song, false)
+      setLyrics(s.lyrics)
+    }
+  }
+
+  function requestRawEdit(edit: PendingRawEdit) {
+    if (proposal !== null) {
+      setPendingRawEdit(edit)
+      return
+    }
+    applyRawEdit(edit)
+  }
+
+  function cancelGenerate() {
+    reqSeqRef.current += 1
+    reqSnapshotRef.current = null
+    setLoading(false)
+    setError('')
+    setCanRetryRules(false)
+    notify('已取消生成')
+  }
+
+  const dirty =
+    lyrics !== initial.lyrics ||
+    translation !== initial.translation ||
+    proposal !== null
 
   const llmReady = Boolean(db.settings.llm.endpoint && (db.settings.llm.hasApiKey || apiKey))
   const originalLines = useMemo(() => linesOf(song), [song])
@@ -431,6 +511,7 @@ export function StructureModal({ close }: { close: () => void }) {
         applyStructureToSong(draft, cleaned, tokenMap)
       })
       const lineCount = cleaned.reduce((n, s) => n + s.lines.length, 0)
+      clearDraft()
       close()
       notify(`已应用整理方案（${cleaned.length} 段 · ${lineCount} 行，可 Ctrl+Z 撤销）`)
     } finally {
@@ -443,7 +524,7 @@ export function StructureModal({ close }: { close: () => void }) {
     : 0
 
   return (
-    <Modal title="AI 整理段落与中日对齐" close={close} wide busy={loading || applying}>
+    <Modal title="AI 整理段落与中日对齐" close={handleClose} wide busy={loading || applying} dirty={dirty}>
       <div className="structTopBar flex wrap">
         <span className={'engineBadge ' + (llmReady ? 'llm' : 'rules')}>
           {llmReady ? <Sparkles size={13} /> : <Wand2 size={13} />}
@@ -451,7 +532,21 @@ export function StructureModal({ close }: { close: () => void }) {
         </span>
         <span className="push" />
         {!llmReady && (
-          <button type="button" className="border structMiniBtn" onClick={openSettings}>
+          <button
+            type="button"
+            className="border structMiniBtn"
+            onClick={() => {
+              cachedStructureDraft = {
+                scopeKey,
+                songId: song.id,
+                baselineUpdatedAt: song.updatedAt,
+                lyrics,
+                translation,
+                proposal,
+              }
+              openSettings()
+            }}
+          >
             <Settings2 size={13} />
             配置 AI
           </button>
@@ -474,12 +569,7 @@ export function StructureModal({ close }: { close: () => void }) {
               type="button"
               className="border structMiniBtn"
               disabled={applying}
-              onClick={() => {
-                const s = serializeSongForStructure(song, true)
-                invalidateProposal()
-                setLyrics(s.lyrics)
-                setTranslation(s.translation)
-              }}
+              onClick={() => requestRawEdit({ kind: 'reset' })}
             >
               <RotateCcw size={13} />
               重置为当前歌曲
@@ -488,11 +578,7 @@ export function StructureModal({ close }: { close: () => void }) {
               type="button"
               className="border structMiniBtn"
               disabled={applying}
-              onClick={() => {
-                const s = serializeSongForStructure(song, false)
-                invalidateProposal()
-                setLyrics(s.lyrics)
-              }}
+              onClick={() => requestRawEdit({ kind: 'strip-sections' })}
             >
               清除现有段落标记重分
             </button>
@@ -505,10 +591,7 @@ export function StructureModal({ close }: { close: () => void }) {
                 value={lyrics}
                 disabled={applying}
                 placeholder={'【Aメロ】\n新しい季節は青春だ\n\n【サビ】\n走れ 未来へ'}
-                onChange={(e) => {
-                  invalidateProposal()
-                  setLyrics(e.target.value)
-                }}
+                onChange={(e) => requestRawEdit({ kind: 'lyrics', value: e.target.value })}
               />
             </Field>
             <Field label="中文译文（可选，粘贴或批量修改后自动逐行对齐）">
@@ -517,10 +600,7 @@ export function StructureModal({ close }: { close: () => void }) {
                 value={translation}
                 disabled={applying}
                 placeholder="每行一句中文翻译，可省略段落标题"
-                onChange={(e) => {
-                  invalidateProposal()
-                  setTranslation(e.target.value)
-                }}
+                onChange={(e) => requestRawEdit({ kind: 'translation', value: e.target.value })}
               />
             </Field>
           </div>
@@ -537,6 +617,11 @@ export function StructureModal({ close }: { close: () => void }) {
           {llmReady ? <Sparkles size={15} /> : <Wand2 size={15} />}
           {loading ? '正在生成整理方案…' : '生成整理方案'}
         </button>
+        {loading && (
+          <button type="button" className="border" onClick={cancelGenerate}>
+            取消生成
+          </button>
+        )}
         {llmReady && (
           <button
             type="button"
@@ -581,11 +666,27 @@ export function StructureModal({ close }: { close: () => void }) {
       )}
 
       <Actions
-        close={close}
+        close={handleClose}
         save={apply}
         label="应用整理方案"
         disabled={!proposal || totalProposedLines === 0 || loading || applying}
       />
+      {pendingRawEdit && (
+        <ConfirmDialog
+          title="清空当前整理预览？"
+          message="修改原始输入将清空当前整理预览方案，确定继续吗？"
+          choices={[
+            { label: '取消修改', value: 'cancel', variant: 'border' },
+            { label: '清空并继续', value: 'confirm', variant: 'danger' },
+          ]}
+          closeValue="cancel"
+          onResolve={(value) => {
+            const edit = pendingRawEdit
+            setPendingRawEdit(null)
+            if (value === 'confirm') applyRawEdit(edit)
+          }}
+        />
+      )}
     </Modal>
   )
 }

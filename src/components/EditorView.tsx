@@ -23,7 +23,7 @@ import {
   History,
 } from 'lucide-react'
 import type { LyricLine, LyricSection } from '../types'
-import { useStudio, CheckBox, Field, selectedQuote, LineMeta } from './ui'
+import { useStudio, CheckBox, Field, selectedQuote, LineMeta, editable } from './ui'
 import {
   linesOf,
   findLine,
@@ -37,6 +37,7 @@ import {
   now,
 } from '../lib/song'
 import { setActiveAssignVersion } from '../lib/assignVersions'
+import { contrastTextColor, memberShortTag } from '../lib/assign'
 import { paintRange, tokensInRange, type PaintPoint } from '../lib/paint'
 import { formatLrcTime } from '../lib/kana'
 import { tokenizeLines } from '../lib/api'
@@ -89,12 +90,14 @@ function LineProperties({
   const {
     song,
     selected: l,
+    previousLine,
     jump,
     change,
     stamp,
     compose,
     notify,
     canEditFull,
+    canStampNow,
     isReviewer,
     isPreviewVersion,
     patchReviewerEditsAction,
@@ -128,14 +131,15 @@ function LineProperties({
       {l && section && (
         <section key={l.id}>
           <Field label="时间码">
-            <div className="flex">
+            <div className="flex wrap">
               <input
                 key={time}
                 placeholder="00:00.00"
                 defaultValue={time}
-                disabled={isPreviewVersion && !isReviewer}
+                disabled={isPreviewVersion}
                 onBlur={(e) => {
                   try {
+                    if (isPreviewVersion) return
                     if (e.target.value !== time) {
                       const nextTs = parseTime(e.target.value)
                       if (isReviewer) {
@@ -153,8 +157,16 @@ function LineProperties({
                 }}
               />
               <button
-                title="打点当前行并前进到下一行 (T)"
+                title={
+                  canStampNow
+                    ? '打点当前行并前进到下一行 (T)'
+                    : isPreviewVersion
+                      ? '预览歌割版本下不能打点，请先切回默认版本'
+                      : '当前不可打点'
+                }
+                aria-keyshortcuts={canStampNow ? 'T' : undefined}
                 className="border"
+                disabled={!canStampNow}
                 onClick={(e) => {
                   e.preventDefault()
                   stamp()
@@ -162,7 +174,24 @@ function LineProperties({
               >
                 <Timer />
                 打点
+                <kbd>T</kbd>
               </button>
+              {canStampNow && previousLine && (
+                <button
+                  type="button"
+                  className="border"
+                  title={`用当前时间重打 ${previousLine.code} (Shift+T)`}
+                  aria-keyshortcuts="Shift+T"
+                  onClick={(e) => {
+                    e.preventDefault()
+                    stamp(previousLine, true)
+                  }}
+                >
+                  <Undo2 />
+                  重打上行
+                  <kbd>Shift+T</kbd>
+                </button>
+              )}
             </div>
           </Field>
           {canEditFull && !isPreviewVersion && (
@@ -261,6 +290,40 @@ function LineProperties({
   )
 }
 type EditingToken = { lineId: string; tokenId: string }
+
+const EDITOR_PREFS_KEY = 'lyric-workbench.editor-prefs'
+interface EditorPrefs {
+  rubyMode?: RubyMode
+  word?: boolean
+  showTags?: boolean
+  inspect?: boolean
+}
+function readEditorPrefs(): EditorPrefs {
+  try {
+    const raw = window.localStorage.getItem(EDITOR_PREFS_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const prefs: EditorPrefs = {}
+    if (parsed.rubyMode === 'kana' || parsed.rubyMode === 'romaji' || parsed.rubyMode === 'off') {
+      prefs.rubyMode = parsed.rubyMode
+    }
+    if (typeof parsed.word === 'boolean') prefs.word = parsed.word
+    if (typeof parsed.showTags === 'boolean') prefs.showTags = parsed.showTags
+    if (typeof parsed.inspect === 'boolean') prefs.inspect = parsed.inspect
+    return prefs
+  } catch {
+    return {}
+  }
+}
+function writeEditorPrefs(prefs: EditorPrefs) {
+  try {
+    window.localStorage.setItem(EDITOR_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
 export default function EditorView({ open }: { open: OpenDialog }) {
   const {
     db,
@@ -306,9 +369,26 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     : ''
   const [brush, setBrush] = useState<string[] | null>(null)
   const [multi, setMulti] = useState(false),
-    [word, setWord] = useState(false)
-  const [rubyMode, setRubyMode] = useState<RubyMode>('kana')
-  const [inspect, setInspect] = useState(() => window.innerWidth > 1100)
+    [word, setWord] = useState(() => Boolean(readEditorPrefs().word))
+  const [rubyMode, setRubyMode] = useState<RubyMode>(() => {
+    const saved = readEditorPrefs().rubyMode
+    return saved === 'kana' || saved === 'romaji' || saved === 'off' ? saved : 'kana'
+  })
+  const [showTags, setShowTags] = useState(() => Boolean(readEditorPrefs().showTags))
+  const [inspect, setInspect] = useState(() => {
+    if (window.innerWidth <= 980) return false
+    const saved = readEditorPrefs().inspect
+    return typeof saved === 'boolean' ? saved : window.innerWidth > 1100
+  })
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 980px)')
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) setInspect(false)
+    }
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
   const [editing, setEditing] = useState<EditingToken>()
   const [busy, working] = useState(false)
   const [moveMenuLineId, setMoveMenuLineId] = useState<string | null>(null)
@@ -328,6 +408,9 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     currentLine && editing ? currentLine.tokens.findIndex((item) => item.id === editing.tokenId) : -1
   const currentToken =
     currentLine && currentTokenIndex >= 0 ? currentLine.tokens[currentTokenIndex] : undefined
+  useEffect(() => {
+    writeEditorPrefs({ rubyMode, word, showTags, inspect })
+  }, [rubyMode, word, showTags, inspect])
   useEffect(() => {
     mountedRef.current = true
     return () => {
@@ -359,13 +442,47 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   }, [song.id, editing, currentLine, currentToken, notify])
   useEffect(() => {
     const stop = () => (drag.current = '')
-    const reset = (e: KeyboardEvent) => {
+    const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (brushLocked) return
+        if (brushLocked || document.querySelector('dialog[open]')) return
         setBrush(null)
         setMulti(false)
         setMoveMenuLineId(null)
         stop()
+        return
+      }
+      if (!allowAssignEdit || isPreviewVersion || brushLocked) return
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      if (editable(e.target) || document.querySelector('dialog[open]')) return
+      if (!e.shiftKey && e.key >= '1' && e.key <= '9') {
+        const member = song.members[Number(e.key) - 1]
+        if (!member) return
+        e.preventDefault()
+        if (!multi && active?.length === 1 && active[0] === member.id) {
+          setBrush(null)
+          setMulti(false)
+        } else {
+          setMulti(false)
+          setBrush([member.id])
+        }
+      } else if (!e.shiftKey && e.key === '0') {
+        e.preventDefault()
+        if (!multi && active?.length === 1 && active[0] === 'ALL') {
+          setBrush(null)
+          setMulti(false)
+        } else {
+          setMulti(false)
+          setBrush(['ALL'])
+        }
+      } else if (e.key === 'e' || e.key === 'E') {
+        e.preventDefault()
+        if (!multi && active?.length === 0) {
+          setBrush(null)
+          setMulti(false)
+        } else {
+          setMulti(false)
+          setBrush([])
+        }
       }
     }
     const closeMenu = (e: MouseEvent) => {
@@ -376,16 +493,16 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     window.addEventListener('pointerup', stop)
     window.addEventListener('pointercancel', stop)
     window.addEventListener('blur', stop)
-    window.addEventListener('keydown', reset)
+    window.addEventListener('keydown', onKey)
     window.addEventListener('mousedown', closeMenu)
     return () => {
       window.removeEventListener('pointerup', stop)
       window.removeEventListener('pointercancel', stop)
       window.removeEventListener('blur', stop)
-      window.removeEventListener('keydown', reset)
+      window.removeEventListener('keydown', onKey)
       window.removeEventListener('mousedown', closeMenu)
     }
-  }, [brushLocked])
+  }, [brushLocked, allowAssignEdit, isPreviewVersion, song.members, active, multi])
   function handleMoveLine(lineId: string, targetSectionId: string, position: 'start' | 'end') {
     const line = findLine(song, lineId)
     const targetSec = song.sections.find((sec) => sec.id === targetSectionId)
@@ -401,8 +518,8 @@ export default function EditorView({ open }: { open: OpenDialog }) {
     jump(lineId)
     notify(`已将 ${oldCode} 移至 ${targetSec.code} (${position === 'start' ? '开头' : '末尾'})`)
   }
-  function applyPaint(id: string, i: number, shiftKey: boolean, groupKey: string) {
-    const range = { word, from: shiftKey ? anchor.current : undefined, to: { id, i } }
+  function applyPaint(id: string, i: number, shiftKey: boolean, groupKey: string, forceLine = false) {
+    const range = { word: forceLine ? false : word, from: shiftKey ? anchor.current : undefined, to: { id, i } }
     if (canEditAssignOnly) {
       const slice = tokensInRange(song, range)
       if (!slice.length) return
@@ -474,112 +591,143 @@ export default function EditorView({ open }: { open: OpenDialog }) {
   }
   return (
     <>
-      {allowAssignEdit && (
-        <div className="brush flex">
-          <div className="segment brushScope">
-            {['整行上色', song.language === 'zh' ? '按字上色' : '按词上色'].map((label, i) => (
-              <button
-                key={i}
-                className={+word === i ? 'chosen' : ''}
-                disabled={brushLocked}
-                onClick={() => {
-                  setWord(!!i)
-                  anchor.current = undefined
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <span className="rule" />
-          <button
-            className={!brushLocked && !painting ? 'active' : ''}
-            disabled={brushLocked}
-            title={canEditAssignOnly ? '点选词语分配成员 (Esc)' : '编辑词语 (Esc)'}
-            onClick={() => {
-              setBrush(null)
-              setMulti(false)
-            }}
-          >
-            <MousePointer2 />
-            {canEditAssignOnly ? '点选' : '编辑'}
-          </button>
-          {song.members.map((m) => (
-            <button
-              className={'swatch ' + (active?.includes(m.id) ? 'picked' : '')}
-              key={m.id}
-              title={m.name} aria-pressed={!!active?.includes(m.id)}
-              disabled={brushLocked}
-              style={{ background: m.color }}
-              onClick={() => {
-                if (!multi) return setBrush([m.id])
-                const ids = active?.filter((k) => k !== 'ALL') || []
-                if (ids.includes(m.id)) return setBrush(ids.length === 1 ? null : ids.filter((k) => k !== m.id))
-                setBrush([...ids, m.id])
-              }}
-            >
-              {m.name}
-            </button>
-          ))}
-          {allowFullEdit && (
-            <button title="管理成员" onClick={() => openGroup(song.groupId)}>
-              <UserRoundCog />
-            </button>
-          )}
-          <button
-            title="自由选择多名合唱成员"
-            disabled={brushLocked}
-            aria-pressed={multi}
-            className={multi ? 'active' : ''}
-            onClick={() => {
-              const nextMulti = !multi
-              setMulti(nextMulti)
-              const kept = active?.filter((k) => k !== 'ALL') || []
-              setBrush(nextMulti && kept.length ? kept : null)
-            }}
-          >
-            <Users />
-            {multi && active?.length ? `多人 (${active.length})` : '多人'}
-          </button>
-          <button
-            aria-pressed={!!active?.includes('ALL')}
-            disabled={brushLocked}
-            className={'all ' + (active?.includes('ALL') ? 'picked' : '')}
-            onClick={() => {
-              setMulti(false)
-              setBrush(['ALL'])
-            }}
-          >
-            ALL
-          </button>
-          <button
-            className={active?.length === 0 ? 'active' : ''}
-            title="橡皮擦"
-            disabled={brushLocked}
-            onClick={() => {
-              setMulti(false)
-              setBrush([])
-            }}
-          >
-            <Eraser />
-          </button>
-          <span className="push" />
-          <button title="撤销 Ctrl+Z" disabled={canEditAssignOnly ? !memberDraft?.canUndo || memberDraft.saving : !canUndo}
-            onClick={() => canEditAssignOnly ? undoMemberDraft() : undo()}>
-            <Undo2 />
-          </button>
-          <button title="重做 Ctrl+Y" disabled={canEditAssignOnly ? !memberDraft?.canRedo || memberDraft.saving : !canRedo}
-            onClick={() => canEditAssignOnly ? undoMemberDraft(true) : undo(true)}>
-            <Redo2 />
-          </button>
-          {allowFullEdit && !inspect && (
-            <button className="inspectToggle" title="行属性、歌割统计与体检" aria-label="歌割与工具" onClick={() => setInspect(true)}>
-              <PanelRight />
-              <span className="inspectToggleLabel">歌割与工具</span>
-            </button>
-          )}
-        </div>
-      )}
+      {allowAssignEdit && (() => {
+        const scopeLabel = word ? (song.language === 'zh' ? '按字' : '按词') : '整行'
+        const brushStatusText = brushLocked
+          ? '正在保存歌割草稿，画笔暂不可用'
+          : active?.length === 0
+            ? `当前画笔：橡皮擦 · ${scopeLabel}清除 · 点击或拖动擦除（按 Esc 切回${canEditAssignOnly ? '点选' : '编辑'}）`
+            : active?.includes('ALL')
+              ? `当前画笔：ALL（全员齐唱） · ${scopeLabel}上色 · 点击或拖动涂色（按 Esc 切回${canEditAssignOnly ? '点选' : '编辑'}）`
+              : active && active.length > 0
+                ? `当前画笔：${active
+                    .map((id) => song.members.find((m) => m.id === id)?.name)
+                    .filter(Boolean)
+                    .join(' / ')} · ${scopeLabel}上色 · 点击或拖动涂色（按 Esc 切回${canEditAssignOnly ? '点选' : '编辑'}）`
+                : multi
+                  ? '多人模式：请选择合唱成员后在歌词上点击或拖动涂色（按 Esc 退出）'
+                  : ''
+        return (
+          <>
+            <div className="brush flex">
+              <div className="brushStart flex">
+                <div className="segment brushScope">
+                  {['整行上色', song.language === 'zh' ? '按字上色' : '按词上色'].map((label, i) => (
+                    <button
+                      key={i}
+                      className={+word === i ? 'chosen' : ''}
+                      disabled={brushLocked}
+                      onClick={() => {
+                        setWord(!!i)
+                        anchor.current = undefined
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <span className="rule" />
+                <button
+                  className={!brushLocked && !painting ? 'active' : ''}
+                  disabled={brushLocked}
+                  title={canEditAssignOnly ? '点选词语分配成员 (Esc)' : '编辑词语 (Esc)'}
+                  onClick={() => {
+                    setBrush(null)
+                    setMulti(false)
+                  }}
+                >
+                  <MousePointer2 />
+                  {canEditAssignOnly ? '点选' : '编辑'}
+                </button>
+              </div>
+              <div className="brushSwatches flex">
+                {song.members.map((m) => (
+                  <button
+                    className={'swatch ' + (active?.includes(m.id) ? 'picked' : '')}
+                    key={m.id}
+                    title={m.name}
+                    aria-pressed={!!active?.includes(m.id)}
+                    disabled={brushLocked}
+                    style={{ background: m.color, color: contrastTextColor(m.color) }}
+                    onClick={() => {
+                      if (!multi) return setBrush([m.id])
+                      const ids = active?.filter((k) => k !== 'ALL') || []
+                      if (ids.includes(m.id)) return setBrush(ids.length === 1 ? null : ids.filter((k) => k !== m.id))
+                      setBrush([...ids, m.id])
+                    }}
+                  >
+                    <span className="swatchTag" aria-hidden="true">{memberShortTag(m, song.members)}</span>
+                    {m.name}
+                  </button>
+                ))}
+                {allowFullEdit && (
+                  <button title="管理成员" onClick={() => openGroup(song.groupId)}>
+                    <UserRoundCog />
+                  </button>
+                )}
+                <button
+                  title="自由选择多名合唱成员"
+                  disabled={brushLocked}
+                  aria-pressed={multi}
+                  className={multi ? 'active' : ''}
+                  onClick={() => {
+                    const nextMulti = !multi
+                    setMulti(nextMulti)
+                    const kept = active?.filter((k) => k !== 'ALL') || []
+                    setBrush(nextMulti && kept.length ? kept : null)
+                  }}
+                >
+                  <Users />
+                  {multi && active?.length ? `多人 (${active.length})` : '多人'}
+                </button>
+                <button
+                  aria-pressed={!!active?.includes('ALL')}
+                  disabled={brushLocked}
+                  className={'all ' + (active?.includes('ALL') ? 'picked' : '')}
+                  onClick={() => {
+                    setMulti(false)
+                    setBrush(['ALL'])
+                  }}
+                >
+                  ALL
+                </button>
+              </div>
+              <div className="brushEnd flex">
+                <button
+                  className={active?.length === 0 ? 'active' : ''}
+                  title="橡皮擦"
+                  disabled={brushLocked}
+                  onClick={() => {
+                    setMulti(false)
+                    setBrush([])
+                  }}
+                >
+                  <Eraser />
+                </button>
+                <button title="撤销 Ctrl+Z" disabled={canEditAssignOnly ? !memberDraft?.canUndo || memberDraft.saving : !canUndo}
+                  onClick={() => canEditAssignOnly ? undoMemberDraft() : undo()}>
+                  <Undo2 />
+                </button>
+                <button title="重做 Ctrl+Y" disabled={canEditAssignOnly ? !memberDraft?.canRedo || memberDraft.saving : !canRedo}
+                  onClick={() => canEditAssignOnly ? undoMemberDraft(true) : undo(true)}>
+                  <Redo2 />
+                </button>
+                {allowFullEdit && !inspect && (
+                  <button className="inspectToggle" title="行属性、歌割统计与体检" aria-label="歌割与工具" onClick={() => setInspect(true)}>
+                    <PanelRight />
+                    <span className="inspectToggleLabel">歌割与工具</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {brushStatusText && (
+              <div className="brushStatus" role="status">
+                {brushStatusText}
+              </div>
+            )}
+          </>
+        )
+      })()}
       {canEditAssignOnly && memberDraft && (
         <div className="memberAssignBanner">
           <div className="memberAssignMeta">
@@ -653,6 +801,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
               </small>
               <span className="push" />
               {(!song.language || song.language === 'ja') && <RubySwitch value={rubyMode} change={setRubyMode} />}
+              <CheckBox label="成员代号" on={showTags} change={setShowTags} />
               {allowFullEdit && (
                 <>
                   <button className="border" disabled={busy} onClick={refresh}>
@@ -717,6 +866,17 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                         (playingLine === l.id ? 'playing ' : '') +
                         (l.gapBefore ? 'gap' : '')
                       }
+                      tabIndex={painting ? 0 : undefined}
+                      onKeyDown={
+                        painting
+                          ? (e) => {
+                              if (e.key !== 'Enter' && e.key !== ' ') return
+                              if ((e.target as HTMLElement).closest('button,input,textarea,select')) return
+                              e.preventDefault()
+                              applyPaint(l.id, 0, e.shiftKey, uid(), true)
+                            }
+                          : undefined
+                      }
                       onMouseDown={(e) => {
                         if (painting && e.button === 0 && !(e.target as HTMLElement).closest('button')) {
                           e.preventDefault()
@@ -754,7 +914,7 @@ export default function EditorView({ open }: { open: OpenDialog }) {
                       <RubyLine
                         line={l}
                         members={song.members}
-                        options={{ ...defaults, rubyMode }}
+                        options={{ ...defaults, rubyMode, tags: showTags }}
                         language={song.language}
                         interactive={allowTokenClick}
                         focusable={!painting}
@@ -906,6 +1066,14 @@ export default function EditorView({ open }: { open: OpenDialog }) {
           line={currentLine}
           token={currentToken}
           close={() => setEditing(undefined)}
+          onNavigate={(nextLineId, nextTokenIdx) => {
+            const targetLine = findLine(song, nextLineId)
+            const targetToken = targetLine?.tokens[nextTokenIdx]
+            if (targetToken) {
+              select(nextLineId)
+              setEditing({ lineId: nextLineId, tokenId: targetToken.id })
+            }
+          }}
         />
       )}
     </>

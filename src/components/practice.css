@@ -6,6 +6,9 @@
   color: var(--text);
   font-size: 13px;
 }
+.boothControls .practiceControls label {
+  white-space: nowrap;
+}
 .practiceControls select {
   max-width: min(42vw, 15em);
   padding-block: 5px;
@@ -84,6 +87,55 @@
 .boothText.dual .cue:has(.practiceAside) { flex-wrap: wrap; gap: 4px; }
 .boothText.dual .cue:has(.practiceAside) .cueBody { flex-basis: 100%; }
 .boothText.dual .practiceAside { margin-left: auto; flex-direction: row; flex-wrap: wrap; }
+.boothQuickActions {
+  justify-content: center;
+  gap: 8px;
+}
+.boothDisplayToggle {
+  display: none;
+}
+.boothDisplayDrawer {
+  display: contents;
+}
+.boothFocusHud {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px calc(14px + var(--safe-right)) 7px calc(14px + var(--safe-left));
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  flex: none;
+  z-index: 4;
+}
+.boothFocusNav {
+  gap: 4px;
+}
+.boothFocusScale button {
+  padding: 5px 8px;
+  min-width: 34px;
+}
+@media (max-width: 1050px) {
+  .boothControls .boothDisplayToggle {
+    display: inline-flex;
+  }
+  .boothControls .boothDisplayDrawer {
+    display: none;
+    flex-basis: 100%;
+    justify-content: center;
+    gap: 8px 12px;
+    padding: 8px 10px 4px;
+    margin-top: 2px;
+    border-top: 1px dashed var(--line);
+    background: var(--side);
+    border-radius: 8px;
+  }
+  .boothControls .boothDisplayDrawer.is-open {
+    display: flex;
+  }
+}
 @media (max-width: 760px) {
   .boothControls .practiceControls { gap: 5px 9px; }
   .practiceCue:not(:empty) { font-size: 14px; padding: 7px 10px; gap: 8px; }
@@ -91,4 +143,6 @@
   .boothText .cue:has(.practiceAside) .cueBody { flex-basis: 100%; }
   .boothText .practiceAside { margin-left: auto; flex-direction: row; flex-wrap: wrap; }
   .boothText .practiceLoop { min-height: 36px; }
+  .boothFocusHud { gap: 6px; padding-block: 6px; }
+  .boothFocusHud button { min-height: 38px; padding-inline: 10px; font-size: 12.5px; }
 }

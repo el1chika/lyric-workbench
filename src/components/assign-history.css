@@ -1,5 +1,7 @@
 dialog.wide:has(.assignHistoryModal) {
   width: min(1120px, 95vw);
+  max-height: 90dvh;
+  overflow: hidden;
 }
 
 .assignHistoryModal {
@@ -597,7 +599,11 @@ dialog.wide:has(.assignHistoryModal) {
   border-color: var(--accent);
 }
 
-@media (max-width: 860px) {
+@media (max-width: 1050px), (max-height: 780px) {
+  dialog.wide:has(.assignHistoryModal) > div {
+    padding-bottom: 16px;
+  }
+
   .assignHistoryLayout {
     grid-template-columns: minmax(0, 1fr);
     height: auto;
@@ -621,7 +627,7 @@ dialog.wide:has(.assignHistoryModal) {
 
 @media (max-width: 520px) {
   dialog.wide:has(.assignHistoryModal) > div {
-    padding: 14px;
+    padding: 0 14px 14px;
   }
 
   .assignHistoryTop > .field,

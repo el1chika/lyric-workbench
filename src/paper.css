@@ -162,11 +162,23 @@
 }
 .sheetPaper .painted {
   font: inherit;
-  color: #202535;
   padding: 0.08em 0.05em;
   border-radius: 0.15em;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
+}
+.sheetPaper [data-assign-tag]::before {
+  content: attr(data-assign-tag);
+  display: inline-block;
+  font: 700 0.54em/1.2 'PingFang SC', 'HarmonyOS Sans SC', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  padding: 0.08em 0.3em;
+  margin-right: 0.28em;
+  border-radius: 0.2em;
+  background: rgba(255, 255, 255, 0.78);
+  color: #1d2233;
+  border: 1px solid rgba(29, 34, 51, 0.26);
+  vertical-align: middle;
+  letter-spacing: 0;
 }
 .sheetPaper .unison {
   border: 1px solid #d9be7a;
@@ -228,12 +240,73 @@
   border-radius: 0.22em;
   font-weight: 600;
 }
+.sheetPaper .legendTag {
+  display: inline-block;
+  font-style: normal;
+  font-weight: 700;
+  font-size: 0.8em;
+  line-height: 1.25;
+  padding: 0.05em 0.32em;
+  margin-right: 0.38em;
+  border-radius: 0.2em;
+  background: rgba(255, 255, 255, 0.72);
+  color: #1d2233;
+  border: 1px solid rgba(29, 34, 51, 0.24);
+  vertical-align: middle;
+}
+.sheetPaper.bwPrint .painted {
+  background: repeating-linear-gradient(
+    -45deg,
+    #f6f6f6,
+    #f6f6f6 4px,
+    #e5e5e5 4px,
+    #e5e5e5 5px
+  ) !important;
+  color: #111 !important;
+  border: 1px solid #222 !important;
+}
+.sheetPaper.bwPrint .painted.unison {
+  background: #fff !important;
+  border: 1.5px dashed #111 !important;
+}
+.sheetPaper.bwPrint .unison:before {
+  color: #111 !important;
+  background: #fff;
+  border: 1px solid #111;
+  border-radius: 0.15em;
+  padding: 0 0.25em;
+}
+.sheetPaper.bwPrint [data-assign-tag]::before {
+  background: #111 !important;
+  color: #fff !important;
+  border-color: #111 !important;
+}
+.sheetPaper.bwPrint .legend span {
+  background: #fff !important;
+  color: #111 !important;
+  border: 1px solid #222 !important;
+}
+.sheetPaper.bwPrint .legendTag {
+  background: #111 !important;
+  color: #fff !important;
+  border-color: #111 !important;
+}
+.sheetPaper.bwPrint h2 {
+  background: #efefef;
+  color: #111;
+  border-left-color: #111;
+}
+.sheetPaper.bwPrint .mark {
+  color: #111;
+  text-decoration: underline;
+}
 @media print {
   .sidebar,
   .shade,
   .player,
   .top,
   .exportPanel,
+  .exportZoomBar,
   .toast,
   dialog {
     display: none !important;

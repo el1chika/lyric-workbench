@@ -7,17 +7,19 @@ export default function ShareView() {
   async function copyLink() {
     const token = song.shareToken
     if (!token) return
-    try {
-      const res = await fetch(`/api/share/${encodeURIComponent(token)}`, {
-        method: 'HEAD',
-        signal: AbortSignal.timeout(15000),
+    await copyText(shareUrl(token), notify)
+    void fetch(`/api/share/${encodeURIComponent(token)}`, {
+      method: 'HEAD',
+      signal: AbortSignal.timeout(8000),
+    })
+      .then((res) => {
+        if (res.status === 404 || res.status === 410) {
+          notify('链接已复制，但该分享链接可能已失效', { tone: 'error' })
+        }
       })
-      if (res.status === 404) return notify('分享链接已失效，请向分享人索取新链接')
-      if (!res.ok) throw Error()
-      await copyText(shareUrl(token), notify)
-    } catch {
-      notify('无法验证分享链接，请稍后重试')
-    }
+      .catch(() => {
+        // Non-blocking check: ignore network/offline errors after copying.
+      })
   }
   return (
     <>
