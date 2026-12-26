@@ -294,3 +294,60 @@ test('untimed and out-of-track phrases only select, and a hidden playing line is
   assert.equal(ui.studio.playingLine, 'L4')
   assert.doesNotMatch(ui.host.textContent, /准备进唱|你！/)
 })
+
+test('loop start survives browser frame-aligned seeking before A, while external out-of-range seeking still clears it', t => {
+  const ui = mount(t), audio = ui.studio.audio.current
+  audio.emit('loadedmetadata')
+  let ok
+  act(() => { ok = ui.studio.setLoopRange(2, 5, '循环测试', 'sec:s1') })
+  assert.equal(ok, true)
+  audio.currentTime = 1.98
+  audio.emit('seeking')
+  audio.emit('seeked')
+  assert.deepEqual(ui.studio.loopRange, { start: 2, end: 5, label: '循环测试', key: 'sec:s1' })
+  audio.currentTime = 1.5
+  audio.emit('seeking')
+  assert.equal(ui.studio.loopRange, null)
+})
+
+test('mid-song navigation follows playingLine when untouched, keeps pre-roll anchor on repeated clicks, and resets when playback advances', t => {
+  const ui = mount(t), audio = ui.studio.audio.current
+  audio.emit('loadedmetadata')
+  audio.currentTime = 6.2
+  audio.emit('play')
+  audio.emit('timeupdate')
+  assert.equal(ui.studio.playingLine, 'L4')
+  ui.click('上一处')
+  assert.equal(ui.studio.selected.id, 'L3')
+  assert.equal(audio.currentTime, 2)
+  // Pre-roll at t=2 places playingLine on L2, yet clicking next immediately must still advance from L3 to L5 (skipping L4).
+  audio.emit('timeupdate')
+  assert.equal(ui.studio.playingLine, 'L2')
+  ui.click('下一处')
+  assert.equal(ui.studio.selected.id, 'L5')
+  // Once playback naturally moves onward to L6, navigation follows L6 rather than the stale anchor.
+  audio.currentTime = 11.2
+  audio.emit('timeupdate')
+  assert.equal(ui.studio.playingLine, 'L6')
+  ui.click('上一处')
+  assert.equal(ui.studio.selected.id, 'L5')
+})
+
+test('duplicate section codes keep distinct loop button states and clicking an out-of-range cue clears loop immediately', t => {
+  const song = fixture()
+  song.sections[1].code = '1A'
+  const ui = mount(t, song), audio = ui.studio.audio.current
+  audio.emit('loadedmetadata')
+  const sectionLoops = () => Array.from(ui.host.getElementsByTagName('button')).filter(b =>
+    b.getAttribute('class')?.includes('practiceLoop') && b.parentNode?.tagName === 'header')
+  assert.equal(sectionLoops().length, 2)
+  ui.dispatch('click', sectionLoops()[0])
+  assert.equal(sectionLoops()[0].getAttribute('aria-pressed'), 'true')
+  assert.equal(sectionLoops()[1].getAttribute('aria-pressed'), 'false')
+  // Clicking line L5 (t=8, outside the first section loop [0, 8)) clears the active loop synchronously.
+  const l5Body = Array.from(ui.host.getElementsByTagName('div')).find(el => el.getAttribute('id') === 'row-L5')?.firstChild
+  assert.ok(l5Body)
+  ui.dispatch('click', l5Body)
+  assert.equal(ui.studio.loopRange, null)
+  assert.equal(audio.currentTime, 8)
+})

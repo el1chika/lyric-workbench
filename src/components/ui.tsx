@@ -25,7 +25,7 @@ import type {
 } from '../types'
 
 export type CommentDraft = { lineId: string; quote?: string; edit?: ReviewComment }
-export type LoopRange = { start: number; end: number; label?: string }
+export type LoopRange = { start: number; end: number; label?: string; key?: string }
 export interface Workspace {
   db: WorkbenchDB
   song: Song
@@ -42,7 +42,7 @@ export interface Workspace {
   audio: RefObject<HTMLAudioElement | null>
   playAt: (sec: number) => void
   loopRange: LoopRange | null
-  setLoopRange: (start: number, end: number, label?: string) => boolean
+  setLoopRange: (start: number, end: number, label?: string, key?: string) => boolean
   clearLoop: () => void
   playingLine?: string
   notify: (message: string) => void

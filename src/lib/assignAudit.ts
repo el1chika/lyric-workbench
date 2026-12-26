@@ -1,5 +1,6 @@
 import type { LyricLine, Song } from '../types'
 import { measureAssignments, validCue } from './assignStats.ts'
+import { formatLrcTime } from './kana.ts'
 
 export interface AssignmentIssue {
   id: string
@@ -26,7 +27,8 @@ export function auditAssignments(song: Song): AssignmentIssue[] {
     const time = line.timestamp
     if (validCue(time)) {
       if (previousCue !== undefined && time < previousCue) {
-        report(line, 'error', 'reversed-time', `${line.code} 时间码倒挂`, `本行 ${time} 秒，早于上一个打点 ${previousCue} 秒。`)
+        report(line, 'error', 'reversed-time', `${line.code} 时间码倒挂`,
+          `本行 ${formatLrcTime(time).slice(1, -1)}，早于上一个打点 ${formatLrcTime(previousCue).slice(1, -1)}。`)
       }
       previousCue = time
     }
@@ -57,7 +59,7 @@ export function auditAssignments(song: Song): AssignmentIssue[] {
     const solo = tokens[0]?.members[0]
     return {
       unassigned: missing > 0 && missing === tokens.length,
-      missingTime: !validCue(time),
+      missingTime: tokens.length > 0 && !validCue(time),
       solo: solo && tokens.every(t => t.bucket === 'solo' && t.members[0] === solo) ? solo : undefined,
       breath: line.tokens.some(t => t.marks?.includes('breath')),
     }

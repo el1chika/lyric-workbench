@@ -68,7 +68,7 @@ export default function AudioBar({ onLine }: { onLine: (id?: string) => void }) 
   }, [src])
   useLayoutEffect(() => {
     if (loopRange) setPendingA(undefined)
-    loopTargetRef.current = null
+    loopTargetRef.current = loopRange ? loopRange.start : null
   }, [loopRange])
 
   const lines = linesOf(song)

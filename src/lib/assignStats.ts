@@ -19,7 +19,7 @@ function weight(token: Token, language?: SongLanguage) {
   // A reading on a punctuation token must not turn it into a sung word.
   if (!/[\p{L}\p{N}]/u.test(token.surface)) return 0
   if (language === 'en') return token.surface.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)?.length ?? 0
-  const text = language === 'zh' ? token.surface : token.reading || token.surface
+  const text = language === 'zh' ? token.surface : token.reading?.trim() || token.surface
   return text.match(/[\p{L}\p{N}]/gu)?.length ?? 0
 }
 

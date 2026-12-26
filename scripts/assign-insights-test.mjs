@@ -219,3 +219,25 @@ test('a mounted member panel follows preview and draft overlays without changing
   assert.doesNotMatch(ui.panel().textContent, /未分配/)
   assert.deepEqual(song.sections[0].lines[0].tokens[0].assign, ['a'])
 })
+
+test('audit formats reversed timestamps cleanly, skips punctuation-only lines for missing-time, and trims blank readings', () => {
+  const song = songOf(
+    [{ surface: '夢', reading: '   ', assign: ['a'] }],
+    [{ surface: '…' }],
+    [{ surface: '光', assign: ['a'] }],
+  )
+  song.language = 'ja'
+  song.sections[0].lines[0].timestamp = 15.1234567
+  song.sections[0].lines[1].timestamp = undefined
+  song.sections[0].lines[2].timestamp = 12.3456789
+  const s = stats(song)
+  assert.equal(s.totalUnits, 2)
+  assert.equal(s.members.find(m => m.memberId === 'a').soloUnits, 2)
+  const issues = audit(song)
+  assert.equal(issues.some(i => i.code === 'missing-time'), false)
+  const reversed = issues.find(i => i.code === 'reversed-time')
+  assert.ok(reversed)
+  assert.doesNotMatch(reversed.detail, /12\.3456789|15\.1234567/)
+  assert.match(reversed.detail, /00:12\.346/)
+  assert.match(reversed.detail, /00:15\.123/)
+})

@@ -185,7 +185,7 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
   function clearLoop() {
     updateLoop(null)
   }
-  function setLoopRange(start: number, end: number, label?: string) {
+  function setLoopRange(start: number, end: number, label?: string, key?: string) {
     const el = audio.current
     const problem = !el?.src ? '请先加载 Demo 音频'
       : !Number.isFinite(el.duration) || el.duration <= 0 ? '请等待音频时长加载完成'
@@ -194,7 +194,7 @@ function SessionWorkspace({ lib }: { lib: ReturnType<typeof useLibrary> }) {
       notify(problem)
       return false
     }
-    updateLoop({ start, end, label })
+    updateLoop(key !== undefined ? { start, end, label, key } : { start, end, label })
     playAt(start)
     return true
   }

@@ -1,5 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Moon, Sun, Columns2, Square, Timer, Undo2, Repeat2, MessageSquareText, ChevronUp, ChevronDown } from 'lucide-react'
+import { linesOf } from '../lib/song'
 import {
   computePrerollStart, cueNext, isPracticeTime, nextMemberLine, practiceRows,
   resolveDefaultFocusMemberId, resolvePracticeLoop, sortedPracticeMembers,
@@ -23,10 +24,19 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
   const [focus, setFocus] = useState(() => resolveDefaultFocusMemberId(song, currentUser))
   const [includeAll, setIncludeAll] = useState(true)
   const [onlyMine, setOnlyMine] = useState(false)
+  const navAnchorRef = useRef<{ lineId: string; allowedPlaying: Set<string | undefined> } | null>(null)
   const activeStamping = canEditLight && stamping
   const members = sortedPracticeMembers(song, currentUser)
   const focusMemberId = !activeStamping && members.some(m => m.id === focus) ? focus : ''
   const filtering = !!focusMemberId && onlyMine
+  useEffect(() => {
+    navAnchorRef.current = null
+  }, [song.id, focusMemberId, includeAll])
+  useEffect(() => {
+    if (navAnchorRef.current && !navAnchorRef.current.allowedPlaying.has(playingLine)) {
+      navAnchorRef.current = null
+    }
+  }, [playingLine])
   // The player button and global T / Shift+T shortcut must never edit a hidden row.
   useLayoutEffect(() => {
     onFilterChange(filtering)
@@ -47,9 +57,12 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
   }, [song, focusMemberId, viewAssignVersionId])
 
   function navigate(direction: 1 | -1) {
-    // The selected destination stays ahead of the playhead during pre-roll; repeated taps must still advance.
-    const target = nextMemberLine(song, selected?.id || playingLine, focusMemberId, direction, includeAll)
+    // Follow live playback unless the user actively navigated or clicked (keeping pre-roll anchor for rapid taps).
+    const originId = navAnchorRef.current?.lineId ?? playingLine ?? selected?.id
+    const target = nextMemberLine(song, originId, focusMemberId, direction, includeAll)
     if (!target) return notify(direction === 1 ? '后面没有你的词了' : '前面没有你的词了')
+    const allowed = new Set<string | undefined>([undefined, playingLine, target.id])
+    navAnchorRef.current = { lineId: target.id, allowedPlaying: allowed }
     jump(target.id)
     const player = audio.current
     if (!player?.src) return notify('已定位，加载音频后可提前 2 秒播放')
@@ -57,13 +70,18 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
     if (!Number.isFinite(player.duration) || player.duration <= 0) return notify('已定位，音频时长尚未加载')
     if (target.timestamp >= player.duration) return notify('已定位，时间码已到达或超出音频末尾')
     const start = computePrerollStart(target.timestamp)
+    const prerollLine = linesOf(song)
+      .filter(l => isPracticeTime(l.timestamp) && l.timestamp <= start)
+      .sort((a, b) => a.timestamp! - b.timestamp!)
+      .at(-1)?.id
+    allowed.add(prerollLine)
     if (loopRange && (start < loopRange.start || target.timestamp >= loopRange.end)) clearLoop()
     playAt(start)
   }
 
-  function loopButton(lines: LyricLine[], label: string, text: string) {
+  function loopButton(lines: LyricLine[], label: string, text: string, key: string) {
     if (activeStamping || !lines.length) return null
-    const active = loopRange?.label === label
+    const active = loopRange?.key ? loopRange.key === key : loopRange?.label === label
     return (
       <button type="button" className="practiceLoop" aria-pressed={active} title={active ? '取消循环' : label}
         onClick={() => {
@@ -72,7 +90,7 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
           if (!player?.src) return notify('请先加载 Demo 音频')
           const bounds = resolvePracticeLoop(song, lines[0].id, lines.at(-1)!.id, player.duration)
           if (typeof bounds === 'string') return notify(bounds)
-          setLoopRange(bounds.start, bounds.end, label)
+          setLoopRange(bounds.start, bounds.end, label, key)
         }}>
         <Repeat2 size={15} />{active ? '取消循环' : text}
       </button>
@@ -188,7 +206,7 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
               <header>
                 <b className="code">{s.code}</b>
                 {s.label}
-                {loopButton(s.lines, '循环段落 ' + s.code, '循环此段')}
+                {loopButton(s.lines, '循环段落 ' + s.code, '循环此段', 'sec:' + s.id)}
               </header>
               {visible.map((line) => {
                 const target = selected?.id === line.id
@@ -209,8 +227,12 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
                     <div
                       className="cueBody"
                       onClick={() => {
+                        navAnchorRef.current = { lineId: line.id, allowedPlaying: new Set([undefined, playingLine, line.id]) }
                         select(line.id)
-                        if (!activeStamping && audio.current?.src && line.timestamp !== undefined) playAt(line.timestamp)
+                        if (!activeStamping && audio.current?.src && line.timestamp !== undefined) {
+                          if (loopRange && (line.timestamp < loopRange.start || line.timestamp >= loopRange.end)) clearLoop()
+                          playAt(line.timestamp)
+                        }
                       }}
                     >
                       <LineMeta line={line} showTime={times} stamping={activeStamping} />
@@ -223,7 +245,7 @@ export default function BoothView({ onFilterChange }: { onFilterChange: (filtere
                         {notes && <span className="practiceNotes" title={`${notes} 条待处理批注`}>
                           <MessageSquareText size={14} aria-hidden="true" />{notes} 条批注
                         </span>}
-                        {mine && loopButton([line], '循环歌词 ' + line.code, '循环此句')}
+                        {mine && loopButton([line], '循环歌词 ' + line.code, '循环此句', 'line:' + line.id)}
                       </div>
                     )}
                     {activeStamping && (
